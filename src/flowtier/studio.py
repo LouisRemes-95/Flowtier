@@ -120,18 +120,12 @@ class AppState(QObject):
         self._worker.start()
 
     def _on_sweep_ready(
-        self,
-        revision: int,
-        confidence: np.ndarray,
-        indices: np.ndarray,
-        labels: np.ndarray,
-        surfaces: list[PolyData],
-        sweep_surface: PolyData,
+        self, revision: int, labels: np.ndarray, surfaces: list[PolyData], sweep_surface: PolyData
     ) -> None:
         if revision != self._revision:
             return
 
-        self._domain_data.apply_sweep_dependencies(confidence, indices, labels)
+        self._domain_data.apply_segmentation(labels)
 
         self.sweep_changed.emit(surfaces, sweep_surface)
 
@@ -732,10 +726,15 @@ class CrossSectionSketcher(QGraphicsView):
 
 
 class SweepWorker(QThread):
-    result_ready = Signal(int, object, object, object, object, object)
+    result_ready = Signal(int, object, object, object)
     failed = Signal(str)
 
-    def __init__(self, domain_data: DomainData, cross_section: np.ndarray, revision: int) -> None:
+    def __init__(
+        self,
+        domain_data: DomainData,
+        cross_section: np.ndarray,
+        revision: int,
+    ) -> None:
         super().__init__()
 
         self._domain_data = domain_data
@@ -744,10 +743,13 @@ class SweepWorker(QThread):
 
     def run(self) -> None:
         try:
-            confidence, indices, labels, surfaces = self._domain_data.compute_segmentation(self._cross_section)
+            labels = self._domain_data.compute_segmentation(self._cross_section)
+
+            surfaces = self._domain_data.compute_plotting_surfaces(labels)
+
             sweep_surface = self._domain_data.compute_sweep_surface(self._cross_section)
 
-            self.result_ready.emit(self._revision, confidence, indices, labels, surfaces, sweep_surface)
+            self.result_ready.emit(self._revision, labels, surfaces, sweep_surface)
 
         except Exception as exc:
             self.failed.emit(str(exc))

@@ -3,16 +3,14 @@ from pathlib import Path
 
 import edt
 import igl
-import mahotas as mh
 import numpy as np
 import trimesh
 from numba import njit, prange
 from pyvista import PolyData
 from rich.progress import BarColumn, Progress, TextColumn
 from scipy.ndimage import binary_dilation, binary_erosion, binary_propagation
-from skimage.morphology import local_minima
 
-from flowtier.common import UserError, console
+from flowtier.common import UserError, console, timed
 
 
 @dataclass(frozen=True)
@@ -317,7 +315,7 @@ class DomainData:
 
                 closest = np.empty((stop - start, 4), dtype=np.int32)
 
-                _find_closest_center_lines(
+                _find_closest_center_lines_kernel(
                     start,
                     coefficients,
                     closest,
@@ -336,115 +334,74 @@ class DomainData:
         self._cross_section = np.zeros(shape, dtype=bool)
         self._cross_section[n, n] = True
 
-    def update_segmentation(self):
-        confidence, indices, labels, _ = self.compute_segmentation(self.cross_section.copy())
-        self.apply_sweep_dependencies(confidence, indices, labels)
+    def update_segmentation(self) -> None:
+        self.apply_segmentation(self.compute_segmentation(self.cross_section.copy()))
 
     def save_segmentation(self, path: Path):
         np.savez_compressed(path, labeled_voxelisation=self._labeled_voxelisation)
 
-    def compute_segmentation(
-        self, cross_section: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[PolyData]]:
+    def compute_segmentation(self, cross_section: np.ndarray) -> np.ndarray:
+        indices, interface_df, interface_indicator = self._compute_interface_fields(cross_section)
 
-        confidence, indices = self._compute_sweep_dependencies(cross_section)
-        labels = self._compute_labeled_voxelisation(confidence, indices)
-        surfaces = self._compute_plotting_surfaces(labels)
-
-        return confidence, indices, labels, surfaces
-
-    def apply_sweep_dependencies(
-        self, confidence_field: np.ndarray, nearest_indices: np.ndarray, labels: np.ndarray
-    ) -> None:
-        self._sweep_confidence_field = confidence_field
-        self._nearest_sweep_indices = nearest_indices
-        self._labeled_voxelisation = labels
-
-    def _compute_sweep_dependencies(
-        self, cross_section: np.ndarray, chunk_size: int = 1_000_000
-    ) -> tuple[np.ndarray, np.ndarray]:
-        shape = tuple(self._grid_shape)
-        n_voxels = int(np.prod(shape))
-
-        distance_field = np.empty(shape, dtype=np.float32)
-        nearest_indices = np.empty(
-            shape,
-            dtype=self._nearest_centerline_indices.dtype,
-        )
-
-        flat_output = distance_field.ravel()
-        flat_indices = nearest_indices.ravel()
-        flat_closest = self._nearest_centerline_indices.reshape(-1, 4)
-
-        cross_section_distance_field = edt.edt(
-            ~cross_section,
-            parallel=4,
-            black_border=False,
-        )
-
-        for start in range(0, n_voxels, chunk_size):
-            stop = min(start + chunk_size, n_voxels)
-
-            _compute_minimum_distance(
-                start,
-                flat_closest[start:stop],
-                self._affine_projection_coefficients,
-                cross_section_distance_field,
-                flat_output[start:stop],
-                flat_indices[start:stop],
-                shape[1],
-                shape[2],
-            )
-
-        confidence_field = np.clip(1.0 - distance_field / distance_field.max(), 0, 1)
-
-        return confidence_field, nearest_indices
-
-    def _compute_labeled_voxelisation(
-        self, sweep_confidence_field: np.ndarray, nearest_sweep_indices: np.ndarray, power: int = 3
-    ) -> np.ndarray:
-        segmentation_field = self._void_confidence_field**power - sweep_confidence_field**power
-
-        mask = self._void_confidence_field < 1
-        minima = local_minima(segmentation_field, connectivity=3) & mask
-
-        unique, inverse = np.unique(nearest_sweep_indices[minima], return_inverse=True)
-
-        if len(unique) > np.iinfo(np.uint16).max:
-            raise ValueError("Too many watershed markers for uint16.")
-
-        markers = np.zeros(minima.shape, dtype=np.uint16)
-        markers[minima] = inverse + 1
-
-        labeled_voxelisation = mh.cwatershed(
-            segmentation_field, markers, Bc=mh.get_structuring_elem(segmentation_field, 3)
-        )
-
-        labeled_voxelisation[~mask] = 0
-
-        if labeled_voxelisation.max() > np.iinfo(np.uint16).max:
-            raise ValueError("Watershed labels exceed uint16 range.")
-
-        labeled_voxelisation = labeled_voxelisation.astype(np.uint16, copy=False)
-
-        return self.majority_smoothing(labeled_voxelisation, mask)
-
-    @staticmethod
-    def majority_smoothing(
-        labels: np.ndarray, mask: np.ndarray, threshold: float = 0.6, max_iterations: int = 5
-    ) -> np.ndarray:
-
-        for _ in range(max_iterations):
-            smoothed = _majority_step(labels, mask, threshold)
-
-            if np.array_equal(labels, smoothed):
-                break
-
-            labels = smoothed
+        labels = self._compute_labeled_voxelisation(indices)
 
         return labels
 
-    def _compute_plotting_surfaces(self, labeled_voxelisation: np.ndarray) -> list[PolyData]:
+    def apply_segmentation(self, labels: np.ndarray) -> None:
+        self._labeled_voxelisation = labels
+
+    def _compute_interface_fields(
+        self, cross_section: np.ndarray, sigma: float = 1.0, chunk_size: int = 1_000_000
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        shape = tuple(self._grid_shape)
+        n_voxels = int(np.prod(shape))
+
+        nearest_sweep_indices = np.empty(
+            shape,
+            dtype=self._nearest_centerline_indices.dtype,
+        )
+        interface_df = np.empty(shape, dtype=np.float32)
+        interface_indicator = np.empty(shape, dtype=np.float32)
+
+        flat_indices = nearest_sweep_indices.ravel()
+        flat_interface_df = interface_df.ravel()
+        flat_interface_indicator = interface_indicator.ravel()
+        flat_closest = self._nearest_centerline_indices.reshape(-1, 4)
+
+        with timed("Cross-section signed distance field"):
+            cross_section_distance_field = edt.edt(~cross_section, parallel=4, black_border=False)
+            cross_section_distance_field -= edt.edt(cross_section, parallel=4, black_border=True)
+
+        with timed("Interface fields"):
+            for start in range(0, n_voxels, chunk_size):
+                stop = min(start + chunk_size, n_voxels)
+
+                _compute_interface_fields_kernel(
+                    start,
+                    flat_closest[start:stop],
+                    self._affine_projection_coefficients,
+                    cross_section_distance_field,
+                    flat_indices[start:stop],
+                    flat_interface_df[start:stop],
+                    flat_interface_indicator[start:stop],
+                    sigma,
+                    shape[1],
+                    shape[2],
+                )
+
+        return nearest_sweep_indices, interface_df, interface_indicator
+
+    def _compute_labeled_voxelisation(
+        self,
+        nearest_sweep_indices: np.ndarray,
+    ) -> np.ndarray:
+        with timed("Idealised labelled voxelisation"):
+            labels = nearest_sweep_indices.astype(np.uint32) + 1
+            labels[self._void_confidence_field >= 1] = 0
+
+        return labels
+
+    def compute_plotting_surfaces(self, labeled_voxelisation: np.ndarray) -> list[PolyData]:
         surfaces = []
 
         labels = np.unique(labeled_voxelisation)
@@ -466,7 +423,7 @@ class DomainData:
     @staticmethod
     def binary_to_voxel_surface(binary: np.ndarray, candidates: np.ndarray, voxel_size: float) -> PolyData:
         indices = np.flatnonzero(candidates)
-        counts = _count_candidate_faces(binary, indices)
+        counts = _count_candidate_faces_kernel(binary, indices)
 
         offsets = np.empty(len(indices) + 1, dtype=np.int64)
         offsets[0] = 0
@@ -477,7 +434,7 @@ class DomainData:
         vertices = np.empty((n_faces * 4, 3), dtype=np.float32)
         faces = np.empty((n_faces, 5), dtype=np.int64)
 
-        _build_candidate_faces(binary, indices, offsets, voxel_size, _CORNERS, vertices, faces)
+        _build_candidate_faces_kernel(binary, indices, offsets, voxel_size, _CORNERS, vertices, faces)
 
         return PolyData(vertices, faces.ravel())
 
@@ -612,7 +569,9 @@ def _bilinear_interpolate(distance_field: np.ndarray, u: float, v: float) -> flo
 
 
 @njit(parallel=True, cache=True)
-def _find_closest_center_lines(start: int, coefficients: np.ndarray, output: np.ndarray, ny: int, nz: int) -> None:
+def _find_closest_center_lines_kernel(
+    start: int, coefficients: np.ndarray, output: np.ndarray, ny: int, nz: int
+) -> None:
     n_lines = coefficients.shape[0]
     n_closest = output.shape[1]
 
@@ -649,17 +608,19 @@ def _find_closest_center_lines(start: int, coefficients: np.ndarray, output: np.
 
 
 @njit(parallel=True, cache=True)
-def _compute_minimum_distance(
+def _compute_interface_fields_kernel(
     start: int,
     closest_lines: np.ndarray,
     coefficients: np.ndarray,
     distance_field: np.ndarray,
-    output: np.ndarray,
     indices_output: np.ndarray,
+    interface_df_output: np.ndarray,
+    interface_indicator_output: np.ndarray,
+    sigma: float,
     ny: int,
     nz: int,
 ) -> None:
-    for p in prange(output.shape[0]):
+    for p in prange(indices_output.shape[0]):
         index = start + p
 
         i = index // (ny * nz)
@@ -667,10 +628,14 @@ def _compute_minimum_distance(
         k = index % nz
 
         minimum = np.inf
+        second_minimum = np.inf
         nearest_index = closest_lines[p, 0]
 
         for c in range(closest_lines.shape[1]):
             line = closest_lines[p, c]
+
+            if line < 0:
+                continue
 
             a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
 
@@ -680,11 +645,23 @@ def _compute_minimum_distance(
             distance = _bilinear_interpolate(distance_field, u, v)
 
             if distance < minimum:
+                second_minimum = minimum
                 minimum = distance
                 nearest_index = line
 
-        output[p] = minimum
+            elif distance < second_minimum:
+                second_minimum = distance
+
         indices_output[p] = nearest_index
+
+        if np.isfinite(second_minimum):
+            interface_df = 0.5 * (second_minimum - minimum)
+
+            interface_df_output[p] = interface_df
+            interface_indicator_output[p] = np.exp(-0.5 * (interface_df / sigma) ** 2)
+        else:
+            interface_df_output[p] = np.inf
+            interface_indicator_output[p] = 0.0
 
 
 _CORNERS = np.array(
@@ -715,8 +692,8 @@ def _exposed_faces(binary, i, j, k):
 
 
 @njit(parallel=True, cache=True)
-def _count_candidate_faces(binary, indices):
-    nx, ny, nz = binary.shape
+def _count_candidate_faces_kernel(binary, indices):
+    _, ny, nz = binary.shape
     counts = np.empty(len(indices), dtype=np.uint8)
 
     for p in prange(len(indices)):
@@ -742,7 +719,7 @@ def _count_candidate_faces(binary, indices):
 
 
 @njit(parallel=True, cache=True)
-def _build_candidate_faces(binary, indices, offsets, voxel_size, corners, vertices, faces):
+def _build_candidate_faces_kernel(binary, indices, offsets, voxel_size, corners, vertices, faces):
     ny, nz = binary.shape[1:]
 
     for p in prange(len(indices)):
@@ -772,60 +749,3 @@ def _build_candidate_faces(binary, indices, offsets, voxel_size, corners, vertic
                 faces[face_id, c + 1] = base + c
 
             face_id += 1
-
-
-@njit(parallel=True)
-def _majority_step(labels, mask, threshold):
-    nx, ny, nz = labels.shape
-    result = np.zeros_like(labels)
-
-    for i in prange(nx):
-        for j in range(ny):
-            for k in range(nz):
-                if not mask[i, j, k]:
-                    continue
-
-                values = np.empty(27, dtype=np.int32)
-                counts = np.zeros(27, dtype=np.int32)
-                n_unique = 0
-                n_valid = 0
-
-                for di in range(-1, 2):
-                    for dj in range(-1, 2):
-                        for dk in range(-1, 2):
-                            x = min(max(i + di, 0), nx - 1)
-                            y = min(max(j + dj, 0), ny - 1)
-                            z = min(max(k + dk, 0), nz - 1)
-
-                            label = labels[x, y, z]
-                            if label == 0:
-                                continue
-
-                            n_valid += 1
-
-                            found = False
-                            for n in range(n_unique):
-                                if values[n] == label:
-                                    counts[n] += 1
-                                    found = True
-                                    break
-
-                            if not found:
-                                values[n_unique] = label
-                                counts[n_unique] = 1
-                                n_unique += 1
-
-                winner = labels[i, j, k]
-                max_count = 0
-
-                for n in range(n_unique):
-                    if counts[n] > max_count or (counts[n] == max_count and values[n] < winner):
-                        winner = values[n]
-                        max_count = counts[n]
-
-                if n_valid > 0 and max_count / n_valid >= threshold:
-                    result[i, j, k] = winner
-                else:
-                    result[i, j, k] = labels[i, j, k]
-
-    return result
