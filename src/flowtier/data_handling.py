@@ -312,10 +312,75 @@ class DomainData:
         return ex, ey
 
     def _build_nearest_centerline_indices(self) -> None:
-        self._nearest_centerline_indices = self._compute_nearest_centerline_indices(tuple(self._grid_shape))
+        self._centerline_origin = np.zeros(3, dtype=int)
+
+        self._nearest_centerline_indices = self._compute_nearest_centerline_indices(
+            tuple(self._grid_shape), show_progress=True
+        )
+
+    def _ensure_centerline_region(self, shape: tuple[int, int, int], origin: tuple[int, int, int]) -> None:
+        old_indices = self._nearest_centerline_indices
+
+        old_lower = self._centerline_origin
+        old_upper = old_lower + np.asarray(old_indices.shape[:3])
+
+        requested_lower = np.asarray(origin, dtype=int)
+        requested_upper = requested_lower + np.asarray(shape)
+
+        new_lower = np.minimum(old_lower, requested_lower)
+        new_upper = np.maximum(old_upper, requested_upper)
+
+        if np.array_equal(new_lower, old_lower) and np.array_equal(new_upper, old_upper):
+            return
+
+        with timed("Growing nearest centerline indices"):
+            new_shape = new_upper - new_lower
+
+            new_indices = np.empty((*new_shape, old_indices.shape[-1]), dtype=old_indices.dtype)
+
+            lower = old_lower - new_lower
+            upper = old_upper - new_lower
+
+            slices = tuple(slice(low, up) for low, up in zip(lower, upper, strict=True))
+            new_indices[slices] = old_indices
+
+            for axis in range(3):
+                for side in range(2):
+                    slab_lower = lower.copy()
+                    slab_upper = upper.copy()
+
+                    if side == 0:
+                        slab_lower[axis] = 0
+                        slab_upper[axis] = lower[axis]
+                    else:
+                        slab_lower[axis] = upper[axis]
+                        slab_upper[axis] = new_shape[axis]
+
+                    slab_shape = slab_upper - slab_lower
+
+                    if np.any(slab_shape == 0):
+                        continue
+
+                    slab_origin = new_lower + slab_lower
+
+                    slices = tuple(slice(l, u) for l, u in zip(slab_lower, slab_upper, strict=True))
+
+                    new_indices[slices] = self._compute_nearest_centerline_indices(
+                        shape=tuple(slab_shape), origin=tuple(slab_origin)
+                    )
+
+                lower[axis] = 0
+                upper[axis] = new_shape[axis]
+
+            self._nearest_centerline_indices = new_indices
+            self._centerline_origin = new_lower
 
     def _compute_nearest_centerline_indices(
-        self, shape: tuple[int, int, int], origin: tuple[int, int, int] = (0, 0, 0), chunk_size: int = 1_000_000
+        self,
+        shape: tuple[int, int, int],
+        origin: tuple[int, int, int] = (0, 0, 0),
+        chunk_size: int = 1_000_000,
+        show_progress: bool = False,
     ) -> np.ndarray:
         coefficients = self._affine_projection_coefficients
         n_lines = coefficients.shape[0]
@@ -334,6 +399,7 @@ class DomainData:
             TextColumn("[white]{task.elapsed:0.1f}s"),
             console=console,
             transient=True,
+            disable=not show_progress,
         ) as progress:
             task = progress.add_task("Finding closest centrelines", total=n_voxels)
 
