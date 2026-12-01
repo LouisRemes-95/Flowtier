@@ -38,7 +38,7 @@ class DomainData:
         return self._precision
 
     @property
-    def grid_shape(self) -> float:
+    def grid_shape(self) -> np.ndarray:
         return self._grid_shape
 
     @property
@@ -63,7 +63,7 @@ class DomainData:
 
         return cross_section[top : cross_section.shape[0] - top, left : cross_section.shape[1] - left]
 
-    def _set_build_direction(self, build_direction: np.ndarray):
+    def _set_build_direction(self, build_direction: np.ndarray) -> None:
         self._build_direction = np.asarray(build_direction, dtype=np.float64)
 
         norm = np.linalg.norm(self._build_direction)
@@ -72,22 +72,6 @@ class DomainData:
             raise ValueError("Build direciton must be finite and nonzero vector.")
 
         self._build_direction /= norm
-
-    @staticmethod
-    def _read_ply_bounds(surface_path: Path) -> np.ndarray | None:
-        with surface_path.open("rb") as file:
-            for line in file:
-                if line.startswith(b"comment domain boundaries "):
-                    bounds = np.fromstring(
-                        line.decode().removeprefix("comment domain boundaries "),
-                        sep=" ",
-                    )
-                    return bounds.reshape(2, 3)
-
-                if line.startswith(b"end_header"):
-                    break
-
-        return None
 
     def _set_and_adjust_boundaries(self, surface_path: Path) -> None:
         boundaries = self._read_ply_bounds(surface_path)
@@ -120,6 +104,22 @@ class DomainData:
             self.warnings.append(warning)
 
         self._boundaries = adjusted_boundaries
+
+    @staticmethod
+    def _read_ply_bounds(surface_path: Path) -> np.ndarray | None:
+        with surface_path.open("rb") as file:
+            for line in file:
+                if line.startswith(b"comment domain boundaries "):
+                    bounds = np.fromstring(
+                        line.decode().removeprefix("comment domain boundaries "),
+                        sep=" ",
+                    )
+                    return bounds.reshape(2, 3)
+
+                if line.startswith(b"end_header"):
+                    break
+
+        return None
 
     def _build_void_distance_field(self, surface_path: Path, chunk_size: int = 100_000, subdivisions: int = 0) -> None:
         """Build the signed void distance field in voxel units.
@@ -218,12 +218,48 @@ class DomainData:
 
             assert np.all(np.isfinite(self._void_distance_field))
 
+    def _build_initial_cross_section(self) -> None:
+        n = int(np.max(self._grid_shape))
+        shape = (n * 2 + 1,) * 2
+
+        self._cross_section = np.zeros(shape, dtype=bool)
+        self._cross_section[n, n] = True
+
+    def set_cross_section(self, cross_section: np.ndarray) -> None:
+        slices = tuple(
+            slice(max(0, (s - t) // 2), max(0, (s - t) // 2) + min(s, t))
+            for s, t in zip(cross_section.shape, self._cross_section.shape, strict=True)
+        )
+        cross_section = cross_section[slices]
+
+        padding = [
+            ((t - s) // 2, (t - s + 1) // 2)
+            for s, t in zip(cross_section.shape, self._cross_section.shape, strict=True)
+        ]
+        self._cross_section = np.pad(cross_section, padding)
+
+    def paint_cross_section(self, i: np.ndarray, j: np.ndarray, value: bool) -> bool:
+        cross_section = self.cross_section
+
+        mirrored_i = cross_section.shape[0] - 1 - i
+
+        if np.all((cross_section[i, j] == value) & (cross_section[mirrored_i, j] == value)):
+            return False
+
+        cross_section[i, j] = value
+        cross_section[mirrored_i, j] = value
+
+        return True
+
     def _build_centerline_dependencies(self, center_lines_path: Path) -> None:
         with np.load(center_lines_path) as data:
             if len(data.files) != 1:
                 raise UserError("The .npz file must contain exactly one array.")
 
             center_lines = data[data.files[0]].astype(np.float32)
+
+        if center_lines.shape[0] == 0:
+            raise UserError("At least one centerline is required.")
 
         if center_lines.ndim != 3 or center_lines.shape[1:] != (2, 3):
             raise UserError(f"Expected an (N, 2, 3) array, got {center_lines.shape}.")
@@ -275,20 +311,21 @@ class DomainData:
 
         return ex, ey
 
-    def _build_nearest_centerline_indices(self, chunk_size: int = 1_000_000) -> None:
+    def _build_nearest_centerline_indices(self) -> None:
+        self._nearest_centerline_indices = self._compute_nearest_centerline_indices(tuple(self._grid_shape))
+
+    def _compute_nearest_centerline_indices(
+        self, shape: tuple[int, int, int], origin: tuple[int, int, int] = (0, 0, 0), chunk_size: int = 1_000_000
+    ) -> np.ndarray:
         coefficients = self._affine_projection_coefficients
         n_lines = coefficients.shape[0]
-
-        if n_lines < 4:
-            raise ValueError("At least four center lines are required.")
-
-        shape = tuple(self._grid_shape)
         n_voxels = int(np.prod(shape))
 
-        dtype = np.uint8 if n_lines <= 256 else np.uint16
+        dtype = np.min_scalar_type(n_lines - 1)
 
-        self._nearest_centerline_indices = np.empty((*shape, 4), dtype=dtype)
-        flat_output = self._nearest_centerline_indices.reshape(-1, 4)
+        n_closest = min(4, n_lines)
+        indices = np.empty((*shape, n_closest), dtype=dtype)
+        flat_indices = indices.reshape(-1, n_closest)
 
         with Progress(
             TextColumn("{task.description}"),
@@ -303,32 +340,16 @@ class DomainData:
             for start in range(0, n_voxels, chunk_size):
                 stop = min(start + chunk_size, n_voxels)
 
-                closest = np.empty((stop - start, 4), dtype=np.int32)
-
                 _find_closest_center_lines_kernel(
-                    start,
-                    coefficients,
-                    closest,
-                    shape[1],
-                    shape[2],
+                    start, coefficients, flat_indices[start:stop], shape[1], shape[2], *origin
                 )
-
-                flat_output[start:stop] = closest
 
                 progress.update(task, advance=stop - start)
 
-    def _build_initial_cross_section(self) -> None:
-        n = int(np.max(self._grid_shape))
-        shape = (n * 2 + 1,) * 2
-
-        self._cross_section = np.zeros(shape, dtype=bool)
-        self._cross_section[n, n] = True
+        return indices
 
     def update_segmentation(self) -> None:
         self.apply_segmentation(self.compute_segmentation(self.cross_section.copy()))
-
-    def save_segmentation(self, path: Path):
-        np.savez_compressed(path, labeled_voxelisation=self._labeled_voxelisation)
 
     def compute_segmentation(self, cross_section: np.ndarray) -> np.ndarray:
         indices, interface_distance_field, interface_indicator = self._compute_interface_fields(cross_section)
@@ -336,9 +357,6 @@ class DomainData:
         labels = self._compute_labeled_voxelisation(indices)
 
         return labels
-
-    def apply_segmentation(self, labels: np.ndarray) -> None:
-        self._labeled_voxelisation = labels
 
     def _compute_interface_fields(
         self, cross_section: np.ndarray, sigma: float = 1.0, chunk_size: int = 1_000_000
@@ -356,7 +374,7 @@ class DomainData:
         flat_indices = nearest_sweep_indices.ravel()
         flat_interface_distance_field = interface_distance_field.ravel()
         flat_interface_indicator = interface_indicator.ravel()
-        flat_closest = self._nearest_centerline_indices.reshape(-1, 4)
+        flat_closest = self._nearest_centerline_indices.reshape(-1, self._nearest_centerline_indices.shape[-1])
 
         with timed("Cross-section signed distance field"):
             cross_section_distance_field = edt.edt(~cross_section, parallel=4, black_border=False)
@@ -377,6 +395,9 @@ class DomainData:
                     sigma,
                     shape[1],
                     shape[2],
+                    0,
+                    0,
+                    0,
                 )
 
         return nearest_sweep_indices, interface_distance_field, interface_indicator
@@ -391,68 +412,11 @@ class DomainData:
 
         return labels
 
-    def compute_plotting_surfaces(self, labeled_voxelisation: np.ndarray) -> list[PolyData]:
-        surfaces = []
+    def save_segmentation(self, path: Path) -> None:
+        np.savez_compressed(path, labeled_voxelisation=self._labeled_voxelisation)
 
-        labels = np.unique(labeled_voxelisation)
-        labels = labels[labels != 0]
-
-        for label in labels:
-            binary = labeled_voxelisation == label
-
-            shell = binary & ~binary_erosion(binary, border_value=0)
-
-            surface = self.binary_to_voxel_surface(binary, shell, self.precision)
-
-            surface.translate(self.boundaries[0] - self.precision / 2, inplace=True)
-
-            surfaces.append(surface)
-
-        return surfaces
-
-    @staticmethod
-    def binary_to_voxel_surface(binary: np.ndarray, candidates: np.ndarray, voxel_size: float) -> PolyData:
-        indices = np.flatnonzero(candidates)
-        counts = _count_candidate_faces_kernel(binary, indices)
-
-        offsets = np.empty(len(indices) + 1, dtype=np.int64)
-        offsets[0] = 0
-        np.cumsum(counts, out=offsets[1:])
-
-        n_faces = int(offsets[-1])
-
-        vertices = np.empty((n_faces * 4, 3), dtype=np.float32)
-        faces = np.empty((n_faces, 5), dtype=np.int64)
-
-        _build_candidate_faces_kernel(binary, indices, offsets, voxel_size, _CORNERS, vertices, faces)
-
-        return PolyData(vertices, faces.ravel())
-
-    def paint_cross_section(self, i: np.ndarray, j: np.ndarray, value: bool) -> bool:
-        cross_section = self.cross_section
-
-        mirrored_i = cross_section.shape[0] - 1 - i
-
-        if np.all((cross_section[i, j] == value) & (cross_section[mirrored_i, j] == value)):
-            return False
-
-        cross_section[i, j] = value
-        cross_section[mirrored_i, j] = value
-
-        return True
-
-    def set_cross_section(self, cross_section: np.ndarray) -> None:
-        slices = tuple(
-            slice(max(0, (s - t) // 2), max(0, (s - t) // 2) + min(s, t))
-            for s, t in zip(cross_section.shape, self._cross_section.shape, strict=True)
-        )
-        cross_section = cross_section[slices]
-
-        padding = [
-            ((t - s) // 2, (t - s + 1) // 2)
-            for s, t in zip(cross_section.shape, self._cross_section.shape, strict=True)
-        ]
-        self._cross_section = np.pad(cross_section, padding)
+    def apply_segmentation(self, labels: np.ndarray) -> None:
+        self._labeled_voxelisation = labels
 
     def compute_sweep_surface(self, cross_section: np.ndarray) -> PolyData:
         pixels = np.argwhere(cross_section)
@@ -536,31 +500,54 @@ class DomainData:
 
         return PolyData(np.vstack(all_vertices), np.vstack(all_faces).ravel())
 
+    def compute_plotting_surfaces(self, labeled_voxelisation: np.ndarray) -> list[PolyData]:
+        surfaces = []
 
-@njit(inline="always")
-def _bilinear_interpolate(distance_field: np.ndarray, u: float, v: float) -> float:
-    nx, ny = distance_field.shape
+        labels = np.unique(labeled_voxelisation)
+        labels = labels[labels != 0]
 
-    u += nx // 2
-    v += ny // 2
+        for label in labels:
+            binary = labeled_voxelisation == label
 
-    i = int(np.floor(u))
-    j = int(np.floor(v))
+            shell = binary & ~binary_erosion(binary, border_value=0)
 
-    if i < 0 or i >= nx - 1 or j < 0 or j >= ny - 1:
-        return np.inf
+            surface = self.binary_to_voxel_surface(binary, shell, self.precision)
 
-    du = u - i
-    dv = v - j
+            surface.translate(self.boundaries[0] - self.precision / 2, inplace=True)
 
-    return (1 - du) * ((1 - dv) * distance_field[i, j] + dv * distance_field[i, j + 1]) + du * (
-        (1 - dv) * distance_field[i + 1, j] + dv * distance_field[i + 1, j + 1]
-    )
+            surfaces.append(surface)
+
+        return surfaces
+
+    @staticmethod
+    def binary_to_voxel_surface(binary: np.ndarray, candidates: np.ndarray, voxel_size: float) -> PolyData:
+        indices = np.flatnonzero(candidates)
+        counts = _count_candidate_faces_kernel(binary, indices)
+
+        offsets = np.empty(len(indices) + 1, dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum(counts, out=offsets[1:])
+
+        n_faces = int(offsets[-1])
+
+        vertices = np.empty((n_faces * 4, 3), dtype=np.float32)
+        faces = np.empty((n_faces, 5), dtype=np.int64)
+
+        _build_candidate_faces_kernel(binary, indices, offsets, voxel_size, _CORNERS, vertices, faces)
+
+        return PolyData(vertices, faces.ravel())
 
 
 @njit(parallel=True, cache=True)
 def _find_closest_center_lines_kernel(
-    start: int, coefficients: np.ndarray, output: np.ndarray, ny: int, nz: int
+    start: int,
+    coefficients: np.ndarray,
+    output: np.ndarray,
+    ny: int,
+    nz: int,
+    origin_x: int,
+    origin_y: int,
+    origin_z: int,
 ) -> None:
     n_lines = coefficients.shape[0]
     n_closest = output.shape[1]
@@ -568,9 +555,9 @@ def _find_closest_center_lines_kernel(
     for p in prange(output.shape[0]):
         index = start + p
 
-        i = index // (ny * nz)
-        j = (index // nz) % ny
-        k = index % nz
+        i = index // (ny * nz) + origin_x
+        j = (index // nz) % ny + origin_y
+        k = index % nz + origin_z
 
         best_distances = np.full(n_closest, np.inf)
         best_indices = np.full(n_closest, -1, dtype=np.int32)
@@ -597,6 +584,27 @@ def _find_closest_center_lines_kernel(
         output[p] = best_indices
 
 
+@njit(inline="always")
+def _bilinear_interpolate(distance_field: np.ndarray, u: float, v: float) -> float:
+    nx, ny = distance_field.shape
+
+    u += nx // 2
+    v += ny // 2
+
+    i = int(np.floor(u))
+    j = int(np.floor(v))
+
+    if i < 0 or i >= nx - 1 or j < 0 or j >= ny - 1:
+        return np.inf
+
+    du = u - i
+    dv = v - j
+
+    return (1 - du) * ((1 - dv) * distance_field[i, j] + dv * distance_field[i, j + 1]) + du * (
+        (1 - dv) * distance_field[i + 1, j] + dv * distance_field[i + 1, j + 1]
+    )
+
+
 @njit(parallel=True, cache=True)
 def _compute_interface_fields_kernel(
     start: int,
@@ -609,13 +617,16 @@ def _compute_interface_fields_kernel(
     sigma: float,
     ny: int,
     nz: int,
+    origin_x: int,
+    origin_y: int,
+    origin_z: int,
 ) -> None:
     for p in prange(indices_output.shape[0]):
         index = start + p
 
-        i = index // (ny * nz)
-        j = (index // nz) % ny
-        k = index % nz
+        i = index // (ny * nz) + origin_x
+        j = (index // nz) % ny + origin_y
+        k = index % nz + origin_z
 
         minimum = np.inf
         second_minimum = np.inf
