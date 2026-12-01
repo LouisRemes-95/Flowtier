@@ -406,14 +406,24 @@ class DomainData:
             compute_distance_field=False,
         )
 
-        with timed("Extending interface indicator"):
-            interface_indicator, interface_origin = self._ensure_interface_indicator_region(
+        # Test global translation cost.
+        for translation in (
+            (0.0, 0.0, 0.0),
+            (0.5, 0.0, 0.0),
+            (-0.5, 0.0, 0.0),
+            (0.0, 0.5, 0.0),
+            (0.0, -0.5, 0.0),
+            (0.0, 0.0, 0.5),
+            (0.0, 0.0, -0.5),
+            (0.0, 0.0, 0.0),
+        ):
+            cost = self._compute_translation_cost(
+                np.asarray(translation),
                 interface_indicator,
                 interface_origin,
-                cross_section_distance_field,
-                shape=tuple(self._grid_shape + 4),
-                origin=(-2, -2, -2),
             )
+
+            console.print(f"Translation: {translation}, cost: {cost:.6f}")
 
         indices, _, _ = self._compute_interface_fields(
             cross_section_distance_field,
@@ -502,6 +512,21 @@ class DomainData:
             origin=origin,
             compute_region=compute_region,
         )
+
+    def _compute_translation_cost(
+        self, translation: np.ndarray, interface_indicator: np.ndarray, interface_origin: np.ndarray
+    ) -> float:
+        """Evaluate the global translation objective in voxel units."""
+
+        offset = translation - interface_origin
+
+        if np.any(offset < 0) or np.any(
+            np.floor(offset + self._grid_shape - 1) + 1 >= np.asarray(interface_indicator.shape)
+        ):
+            raise ValueError("Insufficient interface indicator padding.")
+
+        with timed("Translation cost"):
+            return _compute_translation_cost_kernel(interface_indicator, self._void_distance_field, offset)
 
     def _compute_labeled_voxelisation(
         self,
@@ -821,6 +846,61 @@ def _compute_interface_fields_kernel(
 
             if interface_indicator_output is not None:
                 interface_indicator_output[p] = np.exp(-0.5 * (interface_distance / sigma) ** 2)
+
+
+@njit(parallel=True, cache=True)
+def _compute_translation_cost_kernel(
+    interface_indicator: np.ndarray, void_distance_field: np.ndarray, offset: np.ndarray
+) -> float:
+    nx, ny, nz = void_distance_field.shape
+
+    ox = int(np.floor(offset[0]))
+    oy = int(np.floor(offset[1]))
+    oz = int(np.floor(offset[2]))
+
+    dx = offset[0] - ox
+    dy = offset[1] - oy
+    dz = offset[2] - oz
+
+    w000 = (1 - dx) * (1 - dy) * (1 - dz)
+    w001 = (1 - dx) * (1 - dy) * dz
+    w010 = (1 - dx) * dy * (1 - dz)
+    w011 = (1 - dx) * dy * dz
+    w100 = dx * (1 - dy) * (1 - dz)
+    w101 = dx * (1 - dy) * dz
+    w110 = dx * dy * (1 - dz)
+    w111 = dx * dy * dz
+
+    numerator = 0.0
+    denominator = 0.0
+
+    for i in prange(nx):
+        ii = i + ox
+
+        for j in range(ny):
+            jj = j + oy
+
+            for k in range(nz):
+                kk = k + oz
+
+                weight = (
+                    w000 * interface_indicator[ii, jj, kk]
+                    + w001 * interface_indicator[ii, jj, kk + 1]
+                    + w010 * interface_indicator[ii, jj + 1, kk]
+                    + w011 * interface_indicator[ii, jj + 1, kk + 1]
+                    + w100 * interface_indicator[ii + 1, jj, kk]
+                    + w101 * interface_indicator[ii + 1, jj, kk + 1]
+                    + w110 * interface_indicator[ii + 1, jj + 1, kk]
+                    + w111 * interface_indicator[ii + 1, jj + 1, kk + 1]
+                )
+
+                numerator += weight * void_distance_field[i, j, k]
+                denominator += weight
+
+    if denominator <= 0.0:
+        return np.inf
+
+    return numerator / denominator
 
 
 _CORNERS = np.array(
