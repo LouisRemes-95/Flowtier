@@ -29,7 +29,7 @@ class DomainData:
 
         self._set_build_direction(alg_config.build_direction)
         self._set_and_adjust_boundaries(surface_path)
-        self._build_void_confidence_field(surface_path, subdivisions=2, chunk_size=1_000_000)
+        self._build_void_distance_field(surface_path, subdivisions=2, chunk_size=1_000_000)
         self._build_initial_cross_section()
         self._build_centerline_dependencies(center_lines_path)
 
@@ -121,27 +121,27 @@ class DomainData:
 
         self._boundaries = adjusted_boundaries
 
-    def _build_void_confidence_field(
-        self, surface_path: Path, chunk_size: int = 100_000, subdivisions: int = 0
-    ) -> np.ndarray:
+    def _build_void_distance_field(self, surface_path: Path, chunk_size: int = 100_000, subdivisions: int = 0) -> None:
+        """Build the signed void distance field in voxel units.
 
+        Negative values indicate voids, and positive values indicate solid material.
+        """
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive.")
 
         vertices, faces = igl.read_triangle_mesh(surface_path)
+
         for _ in range(subdivisions):
             smooth_vertices, smooth_faces = igl.loop(vertices, faces, 1)
             fixed_vertices, fixed_faces = igl.upsample(vertices, faces, 1)
 
             assert np.array_equal(smooth_faces, fixed_faces)
 
-            tolerance = self._precision * 0.1
-
             boundary_mask = np.any(
                 np.isclose(
                     fixed_vertices[:, :, None],
                     self.boundaries.T[None, :, :],
-                    atol=tolerance,
+                    atol=self._precision * 0.1,
                     rtol=0,
                 ),
                 axis=(1, 2),
@@ -151,39 +151,35 @@ class DomainData:
 
             vertices, faces = smooth_vertices, smooth_faces
 
+        vertices = (vertices - self.boundaries[0, :]) / self._precision
+
         mesh = trimesh.Trimesh(vertices, faces, process=False)
 
-        shifted_mesh = mesh.copy()
-        shifted_mesh.apply_translation(-self.boundaries[0, :])
-
         with console.status("Voxelising the interface..."):
-            edge_lengths = shifted_mesh.edges_unique_length
-            pitch = self._precision
-
             edge_factor = 1.1
-            max_iter = max(0, int(np.ceil(np.log2(edge_lengths.max() * edge_factor / pitch)))) + 2
+            max_iter = max(0, int(np.ceil(np.log2(mesh.edges_unique_length.max() * edge_factor)))) + 2
 
-            voxel_grid = shifted_mesh.voxelized(
-                pitch=pitch,
+            voxel_grid = mesh.voxelized(
+                pitch=1.0,
                 method="subdivide",
                 edge_factor=edge_factor,
                 max_iter=max_iter,
             )
 
-            indices = np.rint(voxel_grid.points / self._precision).astype(int)
+            indices = np.rint(voxel_grid.points).astype(int)
 
             shape = np.asarray(self._grid_shape)
             valid = np.all((indices >= 0) & (indices < shape), axis=1)
 
-            binary_interface = np.zeros(tuple(shape), dtype=bool)
+            binary_interface = np.zeros(self._grid_shape, dtype=bool)
             binary_interface[tuple(indices[valid].T)] = True
 
-            binary_dilation(binary_interface, iterations=3, output=binary_interface)
+            dilated_interface = binary_dilation(binary_interface, iterations=3)
 
-        distance_field = np.full(self._grid_shape, np.nan, dtype=np.float32)
+        self._void_distance_field = np.full(self._grid_shape, np.nan, dtype=np.float32)
 
-        interface_indices = np.flatnonzero(binary_interface)
-        flat_distance_field = distance_field.ravel()
+        interface_indices = np.flatnonzero(dilated_interface)
+        flat_distance_field = self._void_distance_field.ravel()
 
         with Progress(
             TextColumn("{task.description}"),
@@ -201,32 +197,26 @@ class DomainData:
             for start_index in range(0, len(interface_indices), chunk_size):
                 chunk_indices = interface_indices[start_index : start_index + chunk_size]
 
-                grid_indices = np.column_stack(np.unravel_index(chunk_indices, self._grid_shape))
-                points = self.boundaries[0, :] + grid_indices * self._precision
+                points = np.column_stack(np.unravel_index(chunk_indices, self._grid_shape)).astype(np.float64)
 
-                distances, _, _, _ = igl.signed_distance(
-                    points,
-                    vertices,
-                    faces,
-                    igl.SIGNED_DISTANCE_TYPE_PSEUDONORMAL,
-                )
+                distances, _, _, _ = igl.signed_distance(points, vertices, faces, igl.SIGNED_DISTANCE_TYPE_PSEUDONORMAL)
 
                 flat_distance_field[chunk_indices] = distances
                 progress.update(task, advance=len(chunk_indices))
 
         with console.status("Propagating the void binary..."):
-            structure = np.ones((3,) * 3, dtype=bool)
-            binary_voids = binary_propagation(distance_field < 0, mask=~binary_interface, structure=structure)
+            binary_voids = binary_propagation(
+                self._void_distance_field < 0, mask=~dilated_interface, structure=np.ones((3, 3, 3), dtype=bool)
+            )
 
         with console.status("Computing the rest of the void distance field..."):
-            void_sdf = edt.edt(~binary_interface, anisotropy=(self._precision,) * 3, parallel=4, black_border=False)
+            void_sdf = edt.edt(~binary_interface, parallel=4, black_border=False)
 
             void_sdf[binary_voids] *= -1
 
-            mask = np.isnan(distance_field)
-            distance_field[mask] = void_sdf[mask]
+            self._void_distance_field[~dilated_interface] = void_sdf[~dilated_interface]
 
-        self._void_confidence_field = np.clip(1.0 - distance_field / distance_field.max(), 0, 1)
+            assert np.all(np.isfinite(self._void_distance_field))
 
     def _build_centerline_dependencies(self, center_lines_path: Path) -> None:
         with np.load(center_lines_path) as data:
@@ -341,7 +331,7 @@ class DomainData:
         np.savez_compressed(path, labeled_voxelisation=self._labeled_voxelisation)
 
     def compute_segmentation(self, cross_section: np.ndarray) -> np.ndarray:
-        indices, interface_df, interface_indicator = self._compute_interface_fields(cross_section)
+        indices, interface_distance_field, interface_indicator = self._compute_interface_fields(cross_section)
 
         labels = self._compute_labeled_voxelisation(indices)
 
@@ -360,11 +350,11 @@ class DomainData:
             shape,
             dtype=self._nearest_centerline_indices.dtype,
         )
-        interface_df = np.empty(shape, dtype=np.float32)
+        interface_distance_field = np.empty(shape, dtype=np.float32)
         interface_indicator = np.empty(shape, dtype=np.float32)
 
         flat_indices = nearest_sweep_indices.ravel()
-        flat_interface_df = interface_df.ravel()
+        flat_interface_distance_field = interface_distance_field.ravel()
         flat_interface_indicator = interface_indicator.ravel()
         flat_closest = self._nearest_centerline_indices.reshape(-1, 4)
 
@@ -382,14 +372,14 @@ class DomainData:
                     self._affine_projection_coefficients,
                     cross_section_distance_field,
                     flat_indices[start:stop],
-                    flat_interface_df[start:stop],
+                    flat_interface_distance_field[start:stop],
                     flat_interface_indicator[start:stop],
                     sigma,
                     shape[1],
                     shape[2],
                 )
 
-        return nearest_sweep_indices, interface_df, interface_indicator
+        return nearest_sweep_indices, interface_distance_field, interface_indicator
 
     def _compute_labeled_voxelisation(
         self,
@@ -397,7 +387,7 @@ class DomainData:
     ) -> np.ndarray:
         with timed("Idealised labelled voxelisation"):
             labels = nearest_sweep_indices.astype(np.uint32) + 1
-            labels[self._void_confidence_field >= 1] = 0
+            labels[self._void_distance_field <= 0] = 0
 
         return labels
 
@@ -614,7 +604,7 @@ def _compute_interface_fields_kernel(
     coefficients: np.ndarray,
     distance_field: np.ndarray,
     indices_output: np.ndarray,
-    interface_df_output: np.ndarray,
+    interface_distance_field_output: np.ndarray,
     interface_indicator_output: np.ndarray,
     sigma: float,
     ny: int,
@@ -655,12 +645,12 @@ def _compute_interface_fields_kernel(
         indices_output[p] = nearest_index
 
         if np.isfinite(second_minimum):
-            interface_df = 0.5 * (second_minimum - minimum)
+            interface_distance_field = 0.5 * (second_minimum - minimum)
 
-            interface_df_output[p] = interface_df
-            interface_indicator_output[p] = np.exp(-0.5 * (interface_df / sigma) ** 2)
+            interface_distance_field_output[p] = interface_distance_field
+            interface_indicator_output[p] = np.exp(-0.5 * (interface_distance_field / sigma) ** 2)
         else:
-            interface_df_output[p] = np.inf
+            interface_distance_field_output[p] = np.inf
             interface_indicator_output[p] = 0.0
 
 
