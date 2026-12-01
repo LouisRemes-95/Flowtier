@@ -318,7 +318,48 @@ class DomainData:
             tuple(self._grid_shape), show_progress=True
         )
 
-    def _ensure_centerline_region(self, shape: tuple[int, int, int], origin: tuple[int, int, int]) -> None:
+    def _compute_nearest_centerline_indices(
+        self,
+        shape: tuple[int, int, int],
+        origin: tuple[int, int, int] = (0, 0, 0),
+        chunk_size: int = 1_000_000,
+        show_progress: bool = False,
+    ) -> np.ndarray:
+        coefficients = self._affine_projection_coefficients
+        n_lines = coefficients.shape[0]
+        n_voxels = int(np.prod(shape))
+
+        dtype = np.min_scalar_type(n_lines - 1)
+
+        n_closest = min(4, n_lines)
+        indices = np.empty((*shape, n_closest), dtype=dtype)
+        flat_indices = indices.reshape(-1, n_closest)
+
+        with Progress(
+            TextColumn("{task.description}"),
+            BarColumn(complete_style="blue", finished_style="blue"),
+            TextColumn("{task.percentage:>3.0f}%"),
+            TextColumn("[white]{task.elapsed:0.1f}s"),
+            console=console,
+            transient=True,
+            disable=not show_progress,
+        ) as progress:
+            task = progress.add_task("Finding closest centrelines", total=n_voxels)
+
+            for start in range(0, n_voxels, chunk_size):
+                stop = min(start + chunk_size, n_voxels)
+
+                _find_closest_center_lines_kernel(
+                    start, coefficients, flat_indices[start:stop], shape[1], shape[2], *origin
+                )
+
+                progress.update(task, advance=stop - start)
+
+        return indices
+
+    def _ensure_nearest_centerline_indices_region(
+        self, shape: tuple[int, int, int], origin: tuple[int, int, int]
+    ) -> None:
         old_indices = self._nearest_centerline_indices
 
         old_lower = self._centerline_origin
@@ -375,44 +416,17 @@ class DomainData:
             self._nearest_centerline_indices = new_indices
             self._centerline_origin = new_lower
 
-    def _compute_nearest_centerline_indices(
-        self,
-        shape: tuple[int, int, int],
-        origin: tuple[int, int, int] = (0, 0, 0),
-        chunk_size: int = 1_000_000,
-        show_progress: bool = False,
+    def _get_nearest_centerline_indices_in_region(
+        self, shape: tuple[int, int, int], origin: tuple[int, int, int] = (0, 0, 0)
     ) -> np.ndarray:
-        coefficients = self._affine_projection_coefficients
-        n_lines = coefficients.shape[0]
-        n_voxels = int(np.prod(shape))
+        self._ensure_nearest_centerline_indices_region(shape, origin)
 
-        dtype = np.min_scalar_type(n_lines - 1)
+        lower = np.asarray(origin) - self._centerline_origin
+        upper = lower + np.asarray(shape)
 
-        n_closest = min(4, n_lines)
-        indices = np.empty((*shape, n_closest), dtype=dtype)
-        flat_indices = indices.reshape(-1, n_closest)
+        slices = tuple(slice(low, up) for low, up in zip(lower, upper, strict=True))
 
-        with Progress(
-            TextColumn("{task.description}"),
-            BarColumn(complete_style="blue", finished_style="blue"),
-            TextColumn("{task.percentage:>3.0f}%"),
-            TextColumn("[white]{task.elapsed:0.1f}s"),
-            console=console,
-            transient=True,
-            disable=not show_progress,
-        ) as progress:
-            task = progress.add_task("Finding closest centrelines", total=n_voxels)
-
-            for start in range(0, n_voxels, chunk_size):
-                stop = min(start + chunk_size, n_voxels)
-
-                _find_closest_center_lines_kernel(
-                    start, coefficients, flat_indices[start:stop], shape[1], shape[2], *origin
-                )
-
-                progress.update(task, advance=stop - start)
-
-        return indices
+        return self._nearest_centerline_indices[slices]
 
     def update_segmentation(self) -> None:
         self.apply_segmentation(self.compute_segmentation(self.cross_section.copy()))
@@ -430,17 +444,17 @@ class DomainData:
         shape = tuple(self._grid_shape)
         n_voxels = int(np.prod(shape))
 
-        nearest_sweep_indices = np.empty(
-            shape,
-            dtype=self._nearest_centerline_indices.dtype,
-        )
+        nearest_sweep_indices = np.empty(shape, dtype=self._nearest_centerline_indices.dtype)
         interface_distance_field = np.empty(shape, dtype=np.float32)
         interface_indicator = np.empty(shape, dtype=np.float32)
 
         flat_indices = nearest_sweep_indices.ravel()
         flat_interface_distance_field = interface_distance_field.ravel()
         flat_interface_indicator = interface_indicator.ravel()
-        flat_closest = self._nearest_centerline_indices.reshape(-1, self._nearest_centerline_indices.shape[-1])
+
+        with timed("Retrieving centerline candidates"):
+            closest = self._get_nearest_centerline_indices_in_region(shape)
+            flat_closest = closest.reshape(-1, closest.shape[-1])
 
         with timed("Cross-section signed distance field"):
             cross_section_distance_field = edt.edt(~cross_section, parallel=4, black_border=False)
