@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -368,61 +369,13 @@ class DomainData:
     def _ensure_nearest_centerline_indices_region(
         self, shape: tuple[int, int, int], origin: tuple[int, int, int]
     ) -> None:
-        old_indices = self._nearest_centerline_indices
-
-        old_lower = self._centerline_origin
-        old_upper = old_lower + np.asarray(old_indices.shape[:3])
-
-        requested_lower = np.asarray(origin, dtype=int)
-        requested_upper = requested_lower + np.asarray(shape)
-
-        new_lower = np.minimum(old_lower, requested_lower)
-        new_upper = np.maximum(old_upper, requested_upper)
-
-        if np.array_equal(new_lower, old_lower) and np.array_equal(new_upper, old_upper):
-            return
-
-        with timed("Growing nearest centerline indices"):
-            new_shape = new_upper - new_lower
-
-            new_indices = np.empty((*new_shape, old_indices.shape[-1]), dtype=old_indices.dtype)
-
-            lower = old_lower - new_lower
-            upper = old_upper - new_lower
-
-            slices = tuple(slice(low, up) for low, up in zip(lower, upper, strict=True))
-            new_indices[slices] = old_indices
-
-            for axis in range(3):
-                for side in range(2):
-                    slab_lower = lower.copy()
-                    slab_upper = upper.copy()
-
-                    if side == 0:
-                        slab_lower[axis] = 0
-                        slab_upper[axis] = lower[axis]
-                    else:
-                        slab_lower[axis] = upper[axis]
-                        slab_upper[axis] = new_shape[axis]
-
-                    slab_shape = slab_upper - slab_lower
-
-                    if np.any(slab_shape == 0):
-                        continue
-
-                    slab_origin = new_lower + slab_lower
-
-                    slices = tuple(slice(l, u) for l, u in zip(slab_lower, slab_upper, strict=True))
-
-                    new_indices[slices] = self._compute_nearest_centerline_indices(
-                        shape=tuple(slab_shape), origin=tuple(slab_origin)
-                    )
-
-                lower[axis] = 0
-                upper[axis] = new_shape[axis]
-
-            self._nearest_centerline_indices = new_indices
-            self._centerline_origin = new_lower
+        self._nearest_centerline_indices, self._centerline_origin = _extend_voxel_region(
+            array=self._nearest_centerline_indices,
+            array_origin=self._centerline_origin,
+            shape=shape,
+            origin=origin,
+            compute_region=self._compute_nearest_centerline_indices,
+        )
 
     def _get_nearest_centerline_indices_in_region(
         self, shape: tuple[int, int, int], origin: tuple[int, int, int] = (0, 0, 0)
@@ -442,13 +395,34 @@ class DomainData:
     def compute_segmentation(self, cross_section: np.ndarray) -> np.ndarray:
         cross_section_distance_field = self._compute_cross_section_distance_field(cross_section)
 
-        indices, interface_distance_field, interface_indicator = self._compute_interface_fields(
-            cross_section_distance_field, shape=tuple(self._grid_shape)
+        interface_origin = np.full(3, -1, dtype=int)
+        interface_shape = tuple(self._grid_shape + 2)
+
+        _, _, interface_indicator = self._compute_interface_fields(
+            cross_section_distance_field,
+            shape=interface_shape,
+            origin=tuple(interface_origin),
+            compute_indices=False,
+            compute_distance_field=False,
         )
 
-        labels = self._compute_labeled_voxelisation(indices)
+        with timed("Extending interface indicator"):
+            interface_indicator, interface_origin = self._ensure_interface_indicator_region(
+                interface_indicator,
+                interface_origin,
+                cross_section_distance_field,
+                shape=tuple(self._grid_shape + 4),
+                origin=(-2, -2, -2),
+            )
 
-        return labels
+        indices, _, _ = self._compute_interface_fields(
+            cross_section_distance_field,
+            shape=tuple(self._grid_shape),
+            compute_distance_field=False,
+            compute_indicator=False,
+        )
+
+        return self._compute_labeled_voxelisation(indices)
 
     def _compute_interface_fields(
         self,
@@ -498,6 +472,36 @@ class DomainData:
                 )
 
         return nearest_sweep_indices, interface_distance_field, interface_indicator
+
+    def _ensure_interface_indicator_region(
+        self,
+        interface_indicator: np.ndarray,
+        interface_origin: np.ndarray,
+        cross_section_distance_field: np.ndarray,
+        shape: tuple[int, int, int],
+        origin: tuple[int, int, int],
+    ) -> tuple[np.ndarray, np.ndarray]:
+
+        def compute_region(shape: tuple[int, int, int], origin: tuple[int, int, int]) -> np.ndarray:
+            _, _, indicator = self._compute_interface_fields(
+                cross_section_distance_field,
+                shape=shape,
+                origin=origin,
+                compute_indices=False,
+                compute_distance_field=False,
+            )
+
+            assert indicator is not None
+
+            return indicator
+
+        return _extend_voxel_region(
+            array=interface_indicator,
+            array_origin=interface_origin,
+            shape=shape,
+            origin=origin,
+            compute_region=compute_region,
+        )
 
     def _compute_labeled_voxelisation(
         self,
@@ -633,6 +637,65 @@ class DomainData:
         _build_candidate_faces_kernel(binary, indices, offsets, voxel_size, _CORNERS, vertices, faces)
 
         return PolyData(vertices, faces.ravel())
+
+
+def _extend_voxel_region(
+    array: np.ndarray,
+    array_origin: np.ndarray,
+    shape: tuple[int, int, int],
+    origin: tuple[int, int, int],
+    compute_region: Callable[..., np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+
+    old_lower = array_origin
+    old_upper = old_lower + np.asarray(array.shape[:3])
+
+    requested_lower = np.asarray(origin, dtype=int)
+    requested_upper = requested_lower + np.asarray(shape)
+
+    new_lower = np.minimum(old_lower, requested_lower)
+    new_upper = np.maximum(old_upper, requested_upper)
+
+    if np.array_equal(new_lower, old_lower) and np.array_equal(new_upper, old_upper):
+        return array, array_origin
+
+    new_shape = new_upper - new_lower
+
+    new_array = np.empty((*new_shape, *array.shape[3:]), dtype=array.dtype)
+
+    lower = old_lower - new_lower
+    upper = old_upper - new_lower
+
+    slices = tuple(slice(low, up) for low, up in zip(lower, upper, strict=True))
+    new_array[slices] = array
+
+    for axis in range(3):
+        for side in range(2):
+            slab_lower = lower.copy()
+            slab_upper = upper.copy()
+
+            if side == 0:
+                slab_lower[axis] = 0
+                slab_upper[axis] = lower[axis]
+            else:
+                slab_lower[axis] = upper[axis]
+                slab_upper[axis] = new_shape[axis]
+
+            slab_shape = slab_upper - slab_lower
+
+            if np.any(slab_shape == 0):
+                continue
+
+            slab_origin = new_lower + slab_lower
+
+            slices = tuple(slice(low, up) for low, up in zip(slab_lower, slab_upper, strict=True))
+
+            new_array[slices] = compute_region(shape=tuple(slab_shape), origin=tuple(slab_origin))
+
+        lower[axis] = 0
+        upper[axis] = new_shape[axis]
+
+    return new_array, new_lower
 
 
 @njit(parallel=True, cache=True)
