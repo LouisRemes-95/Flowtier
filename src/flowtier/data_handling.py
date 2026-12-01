@@ -251,6 +251,14 @@ class DomainData:
 
         return True
 
+    @staticmethod
+    def _compute_cross_section_distance_field(cross_section: np.ndarray) -> np.ndarray:
+        with timed("Cross-section signed distance field"):
+            distance_field = edt.edt(~cross_section, parallel=4, black_border=False)
+            distance_field -= edt.edt(cross_section, parallel=4, black_border=True)
+
+        return distance_field
+
     def _build_centerline_dependencies(self, center_lines_path: Path) -> None:
         with np.load(center_lines_path) as data:
             if len(data.files) != 1:
@@ -432,33 +440,44 @@ class DomainData:
         self.apply_segmentation(self.compute_segmentation(self.cross_section.copy()))
 
     def compute_segmentation(self, cross_section: np.ndarray) -> np.ndarray:
-        indices, interface_distance_field, interface_indicator = self._compute_interface_fields(cross_section)
+        cross_section_distance_field = self._compute_cross_section_distance_field(cross_section)
+
+        indices, interface_distance_field, interface_indicator = self._compute_interface_fields(
+            cross_section_distance_field, shape=tuple(self._grid_shape)
+        )
 
         labels = self._compute_labeled_voxelisation(indices)
 
         return labels
 
     def _compute_interface_fields(
-        self, cross_section: np.ndarray, sigma: float = 1.0, chunk_size: int = 1_000_000
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        shape = tuple(self._grid_shape)
+        self,
+        cross_section_distance_field: np.ndarray,
+        shape: tuple[int, int, int],
+        origin: tuple[int, int, int] = (0, 0, 0),
+        sigma: float = 1.0,
+        chunk_size: int = 1_000_000,
+        compute_indices: bool = True,
+        compute_distance_field: bool = True,
+        compute_indicator: bool = True,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         n_voxels = int(np.prod(shape))
 
-        nearest_sweep_indices = np.empty(shape, dtype=self._nearest_centerline_indices.dtype)
-        interface_distance_field = np.empty(shape, dtype=np.float32)
-        interface_indicator = np.empty(shape, dtype=np.float32)
-
-        flat_indices = nearest_sweep_indices.ravel()
-        flat_interface_distance_field = interface_distance_field.ravel()
-        flat_interface_indicator = interface_indicator.ravel()
-
         with timed("Retrieving centerline candidates"):
-            closest = self._get_nearest_centerline_indices_in_region(shape)
+            closest = self._get_nearest_centerline_indices_in_region(shape, origin)
             flat_closest = closest.reshape(-1, closest.shape[-1])
 
-        with timed("Cross-section signed distance field"):
-            cross_section_distance_field = edt.edt(~cross_section, parallel=4, black_border=False)
-            cross_section_distance_field -= edt.edt(cross_section, parallel=4, black_border=True)
+        nearest_sweep_indices = np.empty(shape, dtype=closest.dtype) if compute_indices else None
+
+        interface_distance_field = np.empty(shape, dtype=np.float32) if compute_distance_field else None
+
+        interface_indicator = np.empty(shape, dtype=np.float32) if compute_indicator else None
+
+        flat_indices = nearest_sweep_indices.ravel() if compute_indices else None
+
+        flat_interface_distance_field = interface_distance_field.ravel() if compute_distance_field else None
+
+        flat_interface_indicator = interface_indicator.ravel() if compute_indicator else None
 
         with timed("Interface fields"):
             for start in range(0, n_voxels, chunk_size):
@@ -469,15 +488,13 @@ class DomainData:
                     flat_closest[start:stop],
                     self._affine_projection_coefficients,
                     cross_section_distance_field,
-                    flat_indices[start:stop],
-                    flat_interface_distance_field[start:stop],
-                    flat_interface_indicator[start:stop],
+                    flat_indices[start:stop] if compute_indices else None,
+                    flat_interface_distance_field[start:stop] if compute_distance_field else None,
+                    flat_interface_indicator[start:stop] if compute_indicator else None,
                     sigma,
                     shape[1],
                     shape[2],
-                    0,
-                    0,
-                    0,
+                    *origin,
                 )
 
         return nearest_sweep_indices, interface_distance_field, interface_indicator
@@ -691,9 +708,9 @@ def _compute_interface_fields_kernel(
     closest_lines: np.ndarray,
     coefficients: np.ndarray,
     distance_field: np.ndarray,
-    indices_output: np.ndarray,
-    interface_distance_field_output: np.ndarray,
-    interface_indicator_output: np.ndarray,
+    indices_output: np.ndarray | None,
+    interface_distance_field_output: np.ndarray | None,
+    interface_indicator_output: np.ndarray | None,
     sigma: float,
     ny: int,
     nz: int,
@@ -701,7 +718,7 @@ def _compute_interface_fields_kernel(
     origin_y: int,
     origin_z: int,
 ) -> None:
-    for p in prange(indices_output.shape[0]):
+    for p in prange(closest_lines.shape[0]):
         index = start + p
 
         i = index // (ny * nz) + origin_x
@@ -714,9 +731,6 @@ def _compute_interface_fields_kernel(
 
         for c in range(closest_lines.shape[1]):
             line = closest_lines[p, c]
-
-            if line < 0:
-                continue
 
             a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
 
@@ -733,16 +747,17 @@ def _compute_interface_fields_kernel(
             elif distance < second_minimum:
                 second_minimum = distance
 
-        indices_output[p] = nearest_index
+        if indices_output is not None:
+            indices_output[p] = nearest_index
 
-        if np.isfinite(second_minimum):
-            interface_distance_field = 0.5 * (second_minimum - minimum)
+        if interface_distance_field_output is not None or interface_indicator_output is not None:
+            interface_distance = 0.5 * (second_minimum - minimum) if np.isfinite(second_minimum) else np.inf
 
-            interface_distance_field_output[p] = interface_distance_field
-            interface_indicator_output[p] = np.exp(-0.5 * (interface_distance_field / sigma) ** 2)
-        else:
-            interface_distance_field_output[p] = np.inf
-            interface_indicator_output[p] = 0.0
+            if interface_distance_field_output is not None:
+                interface_distance_field_output[p] = interface_distance
+
+            if interface_indicator_output is not None:
+                interface_indicator_output[p] = np.exp(-0.5 * (interface_distance / sigma) ** 2)
 
 
 _CORNERS = np.array(
