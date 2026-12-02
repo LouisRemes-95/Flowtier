@@ -406,24 +406,61 @@ class DomainData:
             compute_distance_field=False,
         )
 
-        # Test global translation cost.
-        for translation in (
-            (0.0, 0.0, 0.0),
-            (0.5, 0.0, 0.0),
-            (-0.5, 0.0, 0.0),
-            (0.0, 0.5, 0.0),
-            (0.0, -0.5, 0.0),
-            (0.0, 0.0, 0.5),
-            (0.0, 0.0, -0.5),
-            (0.0, 0.0, 0.0),
-        ):
-            cost = self._compute_translation_cost(
-                np.asarray(translation),
-                interface_indicator,
-                interface_origin,
-            )
+        assert interface_indicator is not None
 
-            console.print(f"Translation: {translation}, cost: {cost:.6f}")
+        translation = np.zeros(3, dtype=int)
+        step = 1
+
+        # Warm up both Numba kernels.
+        self._compute_translation_cost(
+            translation,
+            interface_indicator,
+            interface_origin,
+        )
+
+        self._compute_translation_sensitivities(
+            translation,
+            interface_indicator,
+            interface_origin,
+            step,
+        )
+
+        # Reference: six independent cost evaluations.
+        reference_costs = np.empty((3, 2), dtype=np.float64)
+
+        with timed("Six independent translation costs"):
+            for axis in range(3):
+                for side, direction in enumerate((-1, 1)):
+                    neighbour = translation.copy()
+                    neighbour[axis] += direction * step
+
+                    reference_costs[axis, side] = self._compute_translation_cost(
+                        neighbour,
+                        interface_indicator,
+                        interface_origin,
+                    )
+
+        # Combined evaluation.
+        costs = self._compute_translation_sensitivities(
+            translation,
+            interface_indicator,
+            interface_origin,
+            step,
+        )
+
+        # Numerical validation.
+        np.testing.assert_allclose(
+            costs,
+            reference_costs,
+            rtol=1e-8,
+            atol=1e-8,
+        )
+
+        gradient = (costs[:, 1] - costs[:, 0]) / (2 * step)
+
+        console.print(f"Reference costs:\n{reference_costs}")
+        console.print(f"Combined costs:\n{costs}")
+        console.print(f"Cost sensitivities: {gradient}")
 
         indices, _, _ = self._compute_interface_fields(
             cross_section_distance_field,
@@ -432,7 +469,29 @@ class DomainData:
             compute_indicator=False,
         )
 
+        assert indices is not None
+
         return self._compute_labeled_voxelisation(indices)
+
+    def _compute_translation_sensitivities(
+        self, translation: np.ndarray, interface_indicator: np.ndarray, interface_origin: np.ndarray, step: int = 1
+    ) -> np.ndarray:
+        """Evaluate the six neighbouring integer translation costs."""
+
+        if step <= 0:
+            raise ValueError("Step must be positive.")
+
+        offset = translation - interface_origin
+
+        if np.any(offset - step < 0) or np.any(
+            offset + self._grid_shape + step > np.asarray(interface_indicator.shape)
+        ):
+            raise ValueError("Insufficient interface indicator padding.")
+
+        with timed("Translation sensitivities"):
+            return _compute_translation_sensitivities_kernel(
+                interface_indicator, self._void_distance_field, offset, step
+            )
 
     def _compute_interface_fields(
         self,
@@ -516,16 +575,14 @@ class DomainData:
     def _compute_translation_cost(
         self, translation: np.ndarray, interface_indicator: np.ndarray, interface_origin: np.ndarray
     ) -> float:
-        """Evaluate the global translation objective in voxel units."""
+        """Evaluate the cost of an integer backward translation in voxel units."""
 
         offset = translation - interface_origin
 
-        if np.any(offset < 0) or np.any(
-            np.floor(offset + self._grid_shape - 1) + 1 >= np.asarray(interface_indicator.shape)
-        ):
+        if np.any(offset < 0) or np.any(offset + self._grid_shape > np.asarray(interface_indicator.shape)):
             raise ValueError("Insufficient interface indicator padding.")
 
-        with timed("Translation cost"):
+        with timed("Integer translation cost"):
             return _compute_translation_cost_kernel(interface_indicator, self._void_distance_field, offset)
 
     def _compute_labeled_voxelisation(
@@ -853,23 +910,7 @@ def _compute_translation_cost_kernel(
     interface_indicator: np.ndarray, void_distance_field: np.ndarray, offset: np.ndarray
 ) -> float:
     nx, ny, nz = void_distance_field.shape
-
-    ox = int(np.floor(offset[0]))
-    oy = int(np.floor(offset[1]))
-    oz = int(np.floor(offset[2]))
-
-    dx = offset[0] - ox
-    dy = offset[1] - oy
-    dz = offset[2] - oz
-
-    w000 = (1 - dx) * (1 - dy) * (1 - dz)
-    w001 = (1 - dx) * (1 - dy) * dz
-    w010 = (1 - dx) * dy * (1 - dz)
-    w011 = (1 - dx) * dy * dz
-    w100 = dx * (1 - dy) * (1 - dz)
-    w101 = dx * (1 - dy) * dz
-    w110 = dx * dy * (1 - dz)
-    w111 = dx * dy * dz
+    ox, oy, oz = offset
 
     numerator = 0.0
     denominator = 0.0
@@ -881,18 +922,7 @@ def _compute_translation_cost_kernel(
             jj = j + oy
 
             for k in range(nz):
-                kk = k + oz
-
-                weight = (
-                    w000 * interface_indicator[ii, jj, kk]
-                    + w001 * interface_indicator[ii, jj, kk + 1]
-                    + w010 * interface_indicator[ii, jj + 1, kk]
-                    + w011 * interface_indicator[ii, jj + 1, kk + 1]
-                    + w100 * interface_indicator[ii + 1, jj, kk]
-                    + w101 * interface_indicator[ii + 1, jj, kk + 1]
-                    + w110 * interface_indicator[ii + 1, jj + 1, kk]
-                    + w111 * interface_indicator[ii + 1, jj + 1, kk + 1]
-                )
+                weight = np.float64(interface_indicator[ii, jj, k + oz])
 
                 numerator += weight * void_distance_field[i, j, k]
                 denominator += weight
@@ -901,6 +931,69 @@ def _compute_translation_cost_kernel(
         return np.inf
 
     return numerator / denominator
+
+
+@njit(parallel=True, cache=True)
+def _compute_translation_sensitivities_kernel(
+    interface_indicator: np.ndarray, void_distance_field: np.ndarray, offset: np.ndarray, step: int
+) -> np.ndarray:
+    nx, ny, nz = void_distance_field.shape
+    ox, oy, oz = offset
+
+    num_xp = num_xm = 0.0
+    num_yp = num_ym = 0.0
+    num_zp = num_zm = 0.0
+
+    den_xp = den_xm = 0.0
+    den_yp = den_ym = 0.0
+    den_zp = den_zm = 0.0
+
+    for i in prange(nx):
+        ii = i + ox
+
+        for j in range(ny):
+            jj = j + oy
+
+            for k in range(nz):
+                kk = k + oz
+
+                distance = np.float64(void_distance_field[i, j, k])
+
+                xp = np.float64(interface_indicator[ii + step, jj, kk])
+                xm = np.float64(interface_indicator[ii - step, jj, kk])
+
+                yp = np.float64(interface_indicator[ii, jj + step, kk])
+                ym = np.float64(interface_indicator[ii, jj - step, kk])
+
+                zp = np.float64(interface_indicator[ii, jj, kk + step])
+                zm = np.float64(interface_indicator[ii, jj, kk - step])
+
+                num_xp += xp * distance
+                num_xm += xm * distance
+                num_yp += yp * distance
+                num_ym += ym * distance
+                num_zp += zp * distance
+                num_zm += zm * distance
+
+                den_xp += xp
+                den_xm += xm
+                den_yp += yp
+                den_ym += ym
+                den_zp += zp
+                den_zm += zm
+
+    costs = np.empty((3, 2), dtype=np.float64)
+
+    costs[0, 0] = num_xm / den_xm if den_xm > 0 else np.inf
+    costs[0, 1] = num_xp / den_xp if den_xp > 0 else np.inf
+
+    costs[1, 0] = num_ym / den_ym if den_ym > 0 else np.inf
+    costs[1, 1] = num_yp / den_yp if den_yp > 0 else np.inf
+
+    costs[2, 0] = num_zm / den_zm if den_zm > 0 else np.inf
+    costs[2, 1] = num_zp / den_zp if den_zp > 0 else np.inf
+
+    return costs
 
 
 _CORNERS = np.array(
