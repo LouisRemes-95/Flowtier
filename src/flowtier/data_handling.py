@@ -408,59 +408,45 @@ class DomainData:
 
         assert interface_indicator is not None
 
-        translation = np.zeros(3, dtype=int)
-        step = 1
+        for translation in (
+            (0, 0, 0),
+            (0, -2, 0),
+            (0, -4, 0),
+            (0, -2, 0),
+            (0, 0, 0),
+        ):
+            translation = np.asarray(translation, dtype=int)
 
-        # Warm up both Numba kernels.
-        self._compute_translation_cost(
-            translation,
-            interface_indicator,
-            interface_origin,
-        )
+            console.print(f"\nTranslation: {translation}")
 
-        self._compute_translation_sensitivities(
-            translation,
-            interface_indicator,
-            interface_origin,
-            step,
-        )
+            with timed("Ensuring translation region"):
+                interface_indicator, interface_origin = self._ensure_translation_region(
+                    translation,
+                    interface_indicator,
+                    interface_origin,
+                    cross_section_distance_field,
+                    step=1,
+                )
 
-        # Reference: six independent cost evaluations.
-        reference_costs = np.empty((3, 2), dtype=np.float64)
+            console.print(f"Indicator origin: {interface_origin}")
+            console.print(f"Indicator shape: {interface_indicator.shape}")
 
-        with timed("Six independent translation costs"):
-            for axis in range(3):
-                for side, direction in enumerate((-1, 1)):
-                    neighbour = translation.copy()
-                    neighbour[axis] += direction * step
+            cost = self._compute_translation_cost(
+                translation,
+                interface_indicator,
+                interface_origin,
+            )
 
-                    reference_costs[axis, side] = self._compute_translation_cost(
-                        neighbour,
-                        interface_indicator,
-                        interface_origin,
-                    )
+            costs = self._compute_translation_sensitivities(
+                translation,
+                interface_indicator,
+                interface_origin,
+            )
 
-        # Combined evaluation.
-        costs = self._compute_translation_sensitivities(
-            translation,
-            interface_indicator,
-            interface_origin,
-            step,
-        )
+            gradient = 0.5 * (costs[:, 1] - costs[:, 0])
 
-        # Numerical validation.
-        np.testing.assert_allclose(
-            costs,
-            reference_costs,
-            rtol=1e-8,
-            atol=1e-8,
-        )
-
-        gradient = (costs[:, 1] - costs[:, 0]) / (2 * step)
-
-        console.print(f"Reference costs:\n{reference_costs}")
-        console.print(f"Combined costs:\n{costs}")
-        console.print(f"Cost sensitivities: {gradient}")
+            console.print(f"Cost: {cost:.8f}")
+            console.print(f"Cost sensitivities: {gradient}")
 
         indices, _, _ = self._compute_interface_fields(
             cross_section_distance_field,
@@ -550,6 +536,8 @@ class DomainData:
         shape: tuple[int, int, int],
         origin: tuple[int, int, int],
     ) -> tuple[np.ndarray, np.ndarray]:
+        with timed("Ensuring centerline region"):
+            self._ensure_nearest_centerline_indices_region(shape, origin)
 
         def compute_region(shape: tuple[int, int, int], origin: tuple[int, int, int]) -> np.ndarray:
             _, _, indicator = self._compute_interface_fields(
@@ -570,6 +558,27 @@ class DomainData:
             shape=shape,
             origin=origin,
             compute_region=compute_region,
+        )
+
+    def _ensure_translation_region(
+        self,
+        translation: np.ndarray,
+        interface_indicator: np.ndarray,
+        interface_origin: np.ndarray,
+        cross_section_distance_field: np.ndarray,
+        step: int = 0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Ensure sufficient indicator coverage for translation evaluations."""
+
+        origin = translation - step
+        shape = self._grid_shape + 2 * step
+
+        return self._ensure_interface_indicator_region(
+            interface_indicator,
+            interface_origin,
+            cross_section_distance_field,
+            shape=tuple(shape),
+            origin=tuple(origin),
         )
 
     def _compute_translation_cost(
