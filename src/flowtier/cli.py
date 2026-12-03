@@ -79,9 +79,15 @@ def build_parser() -> RichArgumentParser:
         "--build-direction",
         type=float,
         nargs=3,
-        default=1,
         required=True,
         help="Build direction when 3D printing",
+    )
+    parser.add_argument(
+        "-qc",
+        "--quadratic-coefficient",
+        type=float,
+        default=0.1,
+        help="Coefficient of the quadratic penalty for positive void distances (0 recovers the linear objective).",
     )
 
     return parser
@@ -136,7 +142,7 @@ def main() -> int:
         output_path = resolve_output(surface_path, args.output_dir, args.output_name)
 
         app_config = AppConfig(surface_path, centerlines_path, cross_section_state_path, output_path, args.mode)
-        alg_config = AlgConfig(args.precision, np.array(args.build_direction))
+        alg_config = AlgConfig(args.precision, np.array(args.build_direction), args.quadratic_coefficient)
 
         return run_flowtier_studio(app_config, alg_config)
 

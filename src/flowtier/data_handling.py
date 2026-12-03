@@ -18,6 +18,7 @@ from flowtier.common import UserError, console, timed
 class AlgConfig:
     precision: float
     build_direction: np.ndarray
+    quadratic_coefficient: float
 
 
 class DomainData:
@@ -27,6 +28,10 @@ class DomainData:
         if not np.isfinite(alg_config.precision) or alg_config.precision <= 0:
             raise UserError("Precision must be finite and positive.")
         self._precision = alg_config.precision
+
+        if not np.isfinite(alg_config.quadratic_coefficient) or alg_config.quadratic_coefficient < 0:
+            raise UserError("Quadratic coefficient must be finite and non-negative.")
+        self._quadratic_coefficient = alg_config.quadratic_coefficient
 
         self._set_build_direction(alg_config.build_direction)
         self._set_and_adjust_boundaries(surface_path)
@@ -437,26 +442,6 @@ class DomainData:
 
         return self._compute_labeled_voxelisation(indices)
 
-    def _compute_translation_sensitivities(
-        self, translation: np.ndarray, interface_indicator: np.ndarray, interface_origin: np.ndarray, step: int = 1
-    ) -> np.ndarray:
-        """Evaluate the six neighbouring integer translation costs."""
-
-        if step <= 0:
-            raise ValueError("Step must be positive.")
-
-        offset = translation - interface_origin
-
-        if np.any(offset - step < 0) or np.any(
-            offset + self._grid_shape + step > np.asarray(interface_indicator.shape)
-        ):
-            raise ValueError("Insufficient interface indicator padding.")
-
-        with timed("Translation sensitivities"):
-            return _compute_translation_sensitivities_kernel(
-                interface_indicator, self._void_distance_field, offset, step
-            )
-
     def _compute_interface_fields(
         self,
         cross_section_distance_field: np.ndarray,
@@ -563,7 +548,29 @@ class DomainData:
             raise ValueError("Insufficient interface indicator padding.")
 
         with timed("Integer translation cost"):
-            return _compute_translation_cost_kernel(interface_indicator, self._void_distance_field, offset)
+            return _compute_translation_cost_kernel(
+                interface_indicator, self._void_distance_field, offset, self._quadratic_coefficient
+            )
+
+    def _compute_translation_sensitivities(
+        self, translation: np.ndarray, interface_indicator: np.ndarray, interface_origin: np.ndarray, step: int = 1
+    ) -> np.ndarray:
+        """Evaluate the six neighbouring integer translation costs."""
+
+        if step <= 0:
+            raise ValueError("Step must be positive.")
+
+        offset = translation - interface_origin
+
+        if np.any(offset - step < 0) or np.any(
+            offset + self._grid_shape + step > np.asarray(interface_indicator.shape)
+        ):
+            raise ValueError("Insufficient interface indicator padding.")
+
+        with timed("Translation sensitivities"):
+            return _compute_translation_sensitivities_kernel(
+                interface_indicator, self._void_distance_field, offset, step, self._quadratic_coefficient
+            )
 
     def _optimise_translation(
         self, cross_section_distance_field: np.ndarray, max_iterations: int = 100
@@ -1021,9 +1028,14 @@ def _compute_interface_fields_kernel(
                 )
 
 
+@njit(inline="always")
+def _compute_void_cost(distance: float, quadratic_coefficient: float) -> float:
+    return distance + quadratic_coefficient * max(0.0, distance) ** 2
+
+
 @njit(parallel=True, cache=True)
 def _compute_translation_cost_kernel(
-    interface_indicator: np.ndarray, void_distance_field: np.ndarray, offset: np.ndarray
+    interface_indicator: np.ndarray, void_distance_field: np.ndarray, offset: np.ndarray, quadratic_coefficient: float
 ) -> float:
     nx, ny, nz = void_distance_field.shape
     ox, oy, oz = offset
@@ -1039,8 +1051,10 @@ def _compute_translation_cost_kernel(
 
             for k in range(nz):
                 weight = np.float64(interface_indicator[ii, jj, k + oz])
+                distance = np.float64(void_distance_field[i, j, k])
+                void_cost = _compute_void_cost(distance, quadratic_coefficient)
 
-                numerator += weight * void_distance_field[i, j, k]
+                numerator += weight * void_cost
                 denominator += weight
 
     if denominator <= 0.0:
@@ -1051,7 +1065,11 @@ def _compute_translation_cost_kernel(
 
 @njit(parallel=True, cache=True)
 def _compute_translation_sensitivities_kernel(
-    interface_indicator: np.ndarray, void_distance_field: np.ndarray, offset: np.ndarray, step: int
+    interface_indicator: np.ndarray,
+    void_distance_field: np.ndarray,
+    offset: np.ndarray,
+    step: int,
+    quadratic_coefficient: float,
 ) -> np.ndarray:
     nx, ny, nz = void_distance_field.shape
     ox, oy, oz = offset
@@ -1074,6 +1092,7 @@ def _compute_translation_sensitivities_kernel(
                 kk = k + oz
 
                 distance = np.float64(void_distance_field[i, j, k])
+                void_cost = _compute_void_cost(distance, quadratic_coefficient)
 
                 xp = np.float64(interface_indicator[ii + step, jj, kk])
                 xm = np.float64(interface_indicator[ii - step, jj, kk])
@@ -1084,12 +1103,12 @@ def _compute_translation_sensitivities_kernel(
                 zp = np.float64(interface_indicator[ii, jj, kk + step])
                 zm = np.float64(interface_indicator[ii, jj, kk - step])
 
-                num_xp += xp * distance
-                num_xm += xm * distance
-                num_yp += yp * distance
-                num_ym += ym * distance
-                num_zp += zp * distance
-                num_zm += zm * distance
+                num_xp += xp * void_cost
+                num_xm += xm * void_cost
+                num_yp += yp * void_cost
+                num_ym += ym * void_cost
+                num_zp += zp * void_cost
+                num_zm += zm * void_cost
 
                 den_xp += xp
                 den_xm += xm
