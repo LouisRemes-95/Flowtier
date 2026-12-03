@@ -402,6 +402,7 @@ class DomainData:
 
         if self._indicator_cross_section is None or not np.array_equal(cross_section, self._indicator_cross_section):
             self._indicator_cross_section = None
+
             self._compute_interface_fields(
                 cross_section_distance_field,
                 shape=self._interface_indicator.shape,
@@ -410,47 +411,14 @@ class DomainData:
                 compute_distance_field=False,
                 indicator_output=self._interface_indicator,
             )
+
             self._indicator_cross_section = cross_section.copy()
 
-        for translation in (
-            (0, 0, 0),
-            (0, -2, 0),
-            (0, -4, 0),
-            (0, -2, 0),
-            (0, 0, 0),
-        ):
-            translation = np.asarray(translation, dtype=int)
+        with timed("Global translation optimisation"):
+            translation, cost = self._optimise_translation(cross_section_distance_field)
 
-            console.print(f"\nTranslation: {translation}")
-
-            with timed("Ensuring translation region"):
-                self._interface_indicator, self._interface_origin = self._ensure_translation_region(
-                    translation,
-                    self._interface_indicator,
-                    self._interface_origin,
-                    cross_section_distance_field,
-                    step=1,
-                )
-
-            console.print(f"Indicator origin: {self._interface_origin}")
-            console.print(f"Indicator shape: {self._interface_indicator.shape}")
-
-            cost = self._compute_translation_cost(
-                translation,
-                self._interface_indicator,
-                self._interface_origin,
-            )
-
-            costs = self._compute_translation_sensitivities(
-                translation,
-                self._interface_indicator,
-                self._interface_origin,
-            )
-
-            gradient = 0.5 * (costs[:, 1] - costs[:, 0])
-
-            console.print(f"Cost: {cost:.8f}")
-            console.print(f"Cost sensitivities: {gradient}")
+        console.print(f"Optimal translation: {translation}")
+        console.print(f"Optimal cost: {cost:.8f}")
 
         indices, _, _ = self._compute_interface_fields(
             cross_section_distance_field,
@@ -590,6 +558,103 @@ class DomainData:
 
         with timed("Integer translation cost"):
             return _compute_translation_cost_kernel(interface_indicator, self._void_distance_field, offset)
+
+    def _optimise_translation(
+        self, cross_section_distance_field: np.ndarray, max_iterations: int = 100
+    ) -> tuple[np.ndarray, float]:
+        """Minimise the integer translation cost using expanding line searches."""
+
+        translation = np.zeros(3, dtype=int)
+
+        assert self._interface_indicator is not None
+
+        cost = self._compute_translation_cost(translation, self._interface_indicator, self._interface_origin)
+
+        console.print(f"Initial translation cost: {cost:.8f}")
+
+        for iteration in range(max_iterations):
+            self._interface_indicator, self._interface_origin = self._ensure_translation_region(
+                translation, self._interface_indicator, self._interface_origin, cross_section_distance_field, step=1
+            )
+
+            costs = self._compute_translation_sensitivities(
+                translation, self._interface_indicator, self._interface_origin
+            )
+
+            best_translation = translation.copy()
+            best_cost = cost
+
+            for axis in range(3):
+                for column, sign in enumerate((-1, 1)):
+                    candidate_cost = costs[axis, column]
+
+                    if candidate_cost < best_cost:
+                        best_translation = translation.copy()
+                        best_translation[axis] += sign
+                        best_cost = candidate_cost
+
+            if np.all(np.isfinite(costs)):
+                gradient = 0.5 * (costs[:, 1] - costs[:, 0])
+                norm = np.linalg.norm(gradient)
+
+                if norm > 0 and np.isfinite(norm):
+                    direction = -gradient / norm
+
+                    previous_translation = translation
+                    previous_cost = cost
+
+                    for step in (1, 2, 4, 8, 16, 32):
+                        candidate = translation + np.rint(step * direction).astype(int)
+
+                        if np.array_equal(candidate, previous_translation):
+                            continue
+
+                        delta = candidate - translation
+
+                        if np.sum(np.abs(delta)) == 1:
+                            axis = int(np.flatnonzero(delta)[0])
+                            candidate_cost = costs[axis, int(delta[axis] > 0)]
+
+                        else:
+                            self._interface_indicator, self._interface_origin = self._ensure_translation_region(
+                                candidate,
+                                self._interface_indicator,
+                                self._interface_origin,
+                                cross_section_distance_field,
+                            )
+
+                            candidate_cost = self._compute_translation_cost(
+                                candidate, self._interface_indicator, self._interface_origin
+                            )
+
+                        if candidate_cost < best_cost:
+                            best_translation = candidate
+                            best_cost = candidate_cost
+
+                        if not np.isfinite(candidate_cost) or candidate_cost >= previous_cost:
+                            break
+
+                        previous_translation = candidate
+                        previous_cost = candidate_cost
+
+            if best_cost >= cost:
+                if np.isfinite(cost):
+                    console.print(f"Translation optimisation converged after {iteration} accepted iterations.")
+                else:
+                    console.print("[bold yellow]⚠ Warning:[/bold yellow] No finite translation cost found.")
+
+                return translation, cost
+
+            translation = best_translation
+            cost = best_cost
+
+            console.print(f"Iteration {iteration + 1}: translation={translation}, cost={cost:.8f}")
+
+        console.print(
+            f"[bold yellow]⚠ Warning:[/bold yellow] Translation optimisation reached the maximum number of iterations ({max_iterations}) without confirmed convergence."
+        )
+
+        return translation, cost
 
     def _compute_labeled_voxelisation(self, nearest_sweep_indices: np.ndarray) -> np.ndarray:
         with timed("Idealised labelled voxelisation"):
