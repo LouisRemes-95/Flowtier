@@ -321,11 +321,13 @@ class DomainData:
         return ex, ey
 
     def _build_nearest_centerline_indices(self) -> None:
-        self._centerline_origin = np.zeros(3, dtype=int)
-
+        self._centerline_origin = np.full(3, -1, dtype=int)
         self._nearest_centerline_indices = self._compute_nearest_centerline_indices(
-            tuple(self._grid_shape), show_progress=True
+            tuple(self._grid_shape + 2), origin=tuple(self._centerline_origin), show_progress=True
         )
+        self._interface_indicator = None
+        self._interface_origin = self._centerline_origin.copy()
+        self._indicator_cross_section = None
 
     def _compute_nearest_centerline_indices(
         self,
@@ -333,16 +335,15 @@ class DomainData:
         origin: tuple[int, int, int] = (0, 0, 0),
         chunk_size: int = 1_000_000,
         show_progress: bool = False,
+        output: np.ndarray | None = None,
     ) -> np.ndarray:
         coefficients = self._affine_projection_coefficients
         n_lines = coefficients.shape[0]
         n_voxels = int(np.prod(shape))
-
+        n_closest = min(4, n_lines)
         dtype = np.min_scalar_type(n_lines - 1)
 
-        n_closest = min(4, n_lines)
-        indices = np.empty((*shape, n_closest), dtype=dtype)
-        flat_indices = indices.reshape(-1, n_closest)
+        indices = np.empty((*shape, n_closest), dtype=dtype) if output is None else output
 
         with Progress(
             TextColumn("{task.description}"),
@@ -357,18 +358,19 @@ class DomainData:
 
             for start in range(0, n_voxels, chunk_size):
                 stop = min(start + chunk_size, n_voxels)
-
-                _find_closest_center_lines_kernel(
-                    start, coefficients, flat_indices[start:stop], shape[1], shape[2], *origin
-                )
-
+                _find_closest_center_lines_kernel(start, stop, coefficients, indices, *origin)
                 progress.update(task, advance=stop - start)
 
         return indices
 
     def _ensure_nearest_centerline_indices_region(
-        self, shape: tuple[int, int, int], origin: tuple[int, int, int]
+        self, shape: tuple[int, int, int], origin: tuple[int, int, int], adaptive: bool = True
     ) -> None:
+        if adaptive:
+            shape, origin = _adaptive_voxel_region(
+                self._nearest_centerline_indices, self._centerline_origin, shape, origin, self._grid_shape
+            )
+
         self._nearest_centerline_indices, self._centerline_origin = _extend_voxel_region(
             array=self._nearest_centerline_indices,
             array_origin=self._centerline_origin,
@@ -395,18 +397,20 @@ class DomainData:
     def compute_segmentation(self, cross_section: np.ndarray) -> np.ndarray:
         cross_section_distance_field = self._compute_cross_section_distance_field(cross_section)
 
-        interface_origin = np.full(3, -1, dtype=int)
-        interface_shape = tuple(self._grid_shape + 2)
+        if self._interface_indicator is None:
+            self._interface_indicator = np.empty(tuple(self._grid_shape + 2), dtype=np.uint8)
 
-        _, _, interface_indicator = self._compute_interface_fields(
-            cross_section_distance_field,
-            shape=interface_shape,
-            origin=tuple(interface_origin),
-            compute_indices=False,
-            compute_distance_field=False,
-        )
-
-        assert interface_indicator is not None
+        if self._indicator_cross_section is None or not np.array_equal(cross_section, self._indicator_cross_section):
+            self._indicator_cross_section = None
+            self._compute_interface_fields(
+                cross_section_distance_field,
+                shape=self._interface_indicator.shape,
+                origin=tuple(self._interface_origin),
+                compute_indices=False,
+                compute_distance_field=False,
+                indicator_output=self._interface_indicator,
+            )
+            self._indicator_cross_section = cross_section.copy()
 
         for translation in (
             (0, 0, 0),
@@ -420,27 +424,27 @@ class DomainData:
             console.print(f"\nTranslation: {translation}")
 
             with timed("Ensuring translation region"):
-                interface_indicator, interface_origin = self._ensure_translation_region(
+                self._interface_indicator, self._interface_origin = self._ensure_translation_region(
                     translation,
-                    interface_indicator,
-                    interface_origin,
+                    self._interface_indicator,
+                    self._interface_origin,
                     cross_section_distance_field,
                     step=1,
                 )
 
-            console.print(f"Indicator origin: {interface_origin}")
-            console.print(f"Indicator shape: {interface_indicator.shape}")
+            console.print(f"Indicator origin: {self._interface_origin}")
+            console.print(f"Indicator shape: {self._interface_indicator.shape}")
 
             cost = self._compute_translation_cost(
                 translation,
-                interface_indicator,
-                interface_origin,
+                self._interface_indicator,
+                self._interface_origin,
             )
 
             costs = self._compute_translation_sensitivities(
                 translation,
-                interface_indicator,
-                interface_origin,
+                self._interface_indicator,
+                self._interface_origin,
             )
 
             gradient = 0.5 * (costs[:, 1] - costs[:, 0])
@@ -489,40 +493,34 @@ class DomainData:
         compute_indices: bool = True,
         compute_distance_field: bool = True,
         compute_indicator: bool = True,
+        indicator_output: np.ndarray | None = None,
     ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         n_voxels = int(np.prod(shape))
 
         with timed("Retrieving centerline candidates"):
             closest = self._get_nearest_centerline_indices_in_region(shape, origin)
-            flat_closest = closest.reshape(-1, closest.shape[-1])
 
         nearest_sweep_indices = np.empty(shape, dtype=closest.dtype) if compute_indices else None
-
         interface_distance_field = np.empty(shape, dtype=np.float32) if compute_distance_field else None
-
-        interface_indicator = np.empty(shape, dtype=np.float32) if compute_indicator else None
-
-        flat_indices = nearest_sweep_indices.ravel() if compute_indices else None
-
-        flat_interface_distance_field = interface_distance_field.ravel() if compute_distance_field else None
-
-        flat_interface_indicator = interface_indicator.ravel() if compute_indicator else None
+        interface_indicator = (
+            (np.empty(shape, dtype=np.uint8) if indicator_output is None else indicator_output)
+            if compute_indicator
+            else None
+        )
 
         with timed("Interface fields"):
             for start in range(0, n_voxels, chunk_size):
                 stop = min(start + chunk_size, n_voxels)
-
                 _compute_interface_fields_kernel(
                     start,
-                    flat_closest[start:stop],
+                    stop,
+                    closest,
                     self._affine_projection_coefficients,
                     cross_section_distance_field,
-                    flat_indices[start:stop] if compute_indices else None,
-                    flat_interface_distance_field[start:stop] if compute_distance_field else None,
-                    flat_interface_indicator[start:stop] if compute_indicator else None,
+                    nearest_sweep_indices,
+                    interface_distance_field,
+                    interface_indicator,
                     sigma,
-                    shape[1],
-                    shape[2],
                     *origin,
                 )
 
@@ -536,21 +534,20 @@ class DomainData:
         shape: tuple[int, int, int],
         origin: tuple[int, int, int],
     ) -> tuple[np.ndarray, np.ndarray]:
-        with timed("Ensuring centerline region"):
-            self._ensure_nearest_centerline_indices_region(shape, origin)
+        shape, origin = _adaptive_voxel_region(interface_indicator, interface_origin, shape, origin, self._grid_shape)
 
-        def compute_region(shape: tuple[int, int, int], origin: tuple[int, int, int]) -> np.ndarray:
-            _, _, indicator = self._compute_interface_fields(
+        with timed("Ensuring centerline region"):
+            self._ensure_nearest_centerline_indices_region(shape, origin, adaptive=False)
+
+        def compute_region(shape: tuple[int, int, int], origin: tuple[int, int, int], output: np.ndarray) -> None:
+            self._compute_interface_fields(
                 cross_section_distance_field,
                 shape=shape,
                 origin=origin,
                 compute_indices=False,
                 compute_distance_field=False,
+                indicator_output=output,
             )
-
-            assert indicator is not None
-
-            return indicator
 
         return _extend_voxel_region(
             array=interface_indicator,
@@ -594,10 +591,7 @@ class DomainData:
         with timed("Integer translation cost"):
             return _compute_translation_cost_kernel(interface_indicator, self._void_distance_field, offset)
 
-    def _compute_labeled_voxelisation(
-        self,
-        nearest_sweep_indices: np.ndarray,
-    ) -> np.ndarray:
+    def _compute_labeled_voxelisation(self, nearest_sweep_indices: np.ndarray) -> np.ndarray:
         with timed("Idealised labelled voxelisation"):
             labels = nearest_sweep_indices.astype(np.uint32) + 1
             labels[self._void_distance_field <= 0] = 0
@@ -730,12 +724,49 @@ class DomainData:
         return PolyData(vertices, faces.ravel())
 
 
+def _adaptive_voxel_region(
+    array: np.ndarray,
+    array_origin: np.ndarray,
+    shape: tuple[int, int, int],
+    origin: tuple[int, int, int],
+    grid_shape: np.ndarray,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Grow only the requested sides using domain size and existing padding."""
+
+    old_lower = array_origin
+    old_upper = old_lower + np.asarray(array.shape[:3])
+    requested_lower = np.asarray(origin, dtype=int)
+    requested_upper = requested_lower + np.asarray(shape)
+
+    lower_growth = np.maximum(old_lower - requested_lower, 0)
+    upper_growth = np.maximum(requested_upper - old_upper, 0)
+    minimum_growth = np.ceil(0.01 * grid_shape).astype(int)
+    lower_padding = np.maximum(-old_lower, 0)
+    upper_padding = np.maximum(old_upper - grid_shape, 0)
+
+    lower_growth = np.where(
+        lower_growth > 0,
+        np.maximum(lower_growth, np.maximum(minimum_growth, np.ceil(0.5 * lower_padding).astype(int))),
+        0,
+    )
+    upper_growth = np.where(
+        upper_growth > 0,
+        np.maximum(upper_growth, np.maximum(minimum_growth, np.ceil(0.5 * upper_padding).astype(int))),
+        0,
+    )
+
+    new_lower = old_lower - lower_growth
+    new_upper = old_upper + upper_growth
+
+    return tuple(new_upper - new_lower), tuple(new_lower)
+
+
 def _extend_voxel_region(
     array: np.ndarray,
     array_origin: np.ndarray,
     shape: tuple[int, int, int],
     origin: tuple[int, int, int],
-    compute_region: Callable[..., np.ndarray],
+    compute_region: Callable[..., np.ndarray | None],
 ) -> tuple[np.ndarray, np.ndarray]:
 
     old_lower = array_origin
@@ -781,7 +812,7 @@ def _extend_voxel_region(
 
             slices = tuple(slice(low, up) for low, up in zip(slab_lower, slab_upper, strict=True))
 
-            new_array[slices] = compute_region(shape=tuple(slab_shape), origin=tuple(slab_origin))
+            compute_region(shape=tuple(slab_shape), origin=tuple(slab_origin), output=new_array[slices])
 
         lower[axis] = 0
         upper[axis] = new_shape[axis]
@@ -791,24 +822,21 @@ def _extend_voxel_region(
 
 @njit(parallel=True, cache=True)
 def _find_closest_center_lines_kernel(
-    start: int,
-    coefficients: np.ndarray,
-    output: np.ndarray,
-    ny: int,
-    nz: int,
-    origin_x: int,
-    origin_y: int,
-    origin_z: int,
+    start: int, stop: int, coefficients: np.ndarray, output: np.ndarray, origin_x: int, origin_y: int, origin_z: int
 ) -> None:
     n_lines = coefficients.shape[0]
-    n_closest = output.shape[1]
+    _, ny, nz, n_closest = output.shape
 
-    for p in prange(output.shape[0]):
-        index = start + p
+    for p in prange(start, stop):
+        index = np.int64(p)
 
-        i = index // (ny * nz) + origin_x
-        j = (index // nz) % ny + origin_y
-        k = index % nz + origin_z
+        i = index // (ny * nz)
+        j = (index // nz) % ny
+        k = index % nz
+
+        x = i + origin_x
+        y = j + origin_y
+        z = k + origin_z
 
         best_distances = np.full(n_closest, np.inf)
         best_indices = np.full(n_closest, -1, dtype=np.int32)
@@ -816,8 +844,8 @@ def _find_closest_center_lines_kernel(
         for line in range(n_lines):
             a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
 
-            u = a0 + ax * i + ay * j + az * k
-            v = b0 + bx * i + by * j + bz * k
+            u = a0 + ax * x + ay * y + az * z
+            v = b0 + bx * x + by * y + bz * z
 
             distance_squared = u * u + v * v
 
@@ -832,7 +860,7 @@ def _find_closest_center_lines_kernel(
                 best_distances[pos] = distance_squared
                 best_indices[pos] = line
 
-        output[p] = best_indices
+        output[i, j, k] = best_indices
 
 
 @njit(inline="always")
@@ -859,6 +887,7 @@ def _bilinear_interpolate(distance_field: np.ndarray, u: float, v: float) -> flo
 @njit(parallel=True, cache=True)
 def _compute_interface_fields_kernel(
     start: int,
+    stop: int,
     closest_lines: np.ndarray,
     coefficients: np.ndarray,
     distance_field: np.ndarray,
@@ -866,30 +895,34 @@ def _compute_interface_fields_kernel(
     interface_distance_field_output: np.ndarray | None,
     interface_indicator_output: np.ndarray | None,
     sigma: float,
-    ny: int,
-    nz: int,
     origin_x: int,
     origin_y: int,
     origin_z: int,
 ) -> None:
-    for p in prange(closest_lines.shape[0]):
-        index = start + p
+    _, ny, nz, n_closest = closest_lines.shape
 
-        i = index // (ny * nz) + origin_x
-        j = (index // nz) % ny + origin_y
-        k = index % nz + origin_z
+    for p in prange(start, stop):
+        index = np.int64(p)
+
+        i = index // (ny * nz)
+        j = (index // nz) % ny
+        k = index % nz
+
+        x = i + origin_x
+        y = j + origin_y
+        z = k + origin_z
 
         minimum = np.inf
         second_minimum = np.inf
-        nearest_index = closest_lines[p, 0]
+        nearest_index = closest_lines[i, j, k, 0]
 
-        for c in range(closest_lines.shape[1]):
-            line = closest_lines[p, c]
+        for c in range(n_closest):
+            line = closest_lines[i, j, k, c]
 
             a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
 
-            u = a0 + ax * i + ay * j + az * k
-            v = b0 + bx * i + by * j + bz * k
+            u = a0 + ax * x + ay * y + az * z
+            v = b0 + bx * x + by * y + bz * z
 
             distance = _bilinear_interpolate(distance_field, u, v)
 
@@ -902,16 +935,18 @@ def _compute_interface_fields_kernel(
                 second_minimum = distance
 
         if indices_output is not None:
-            indices_output[p] = nearest_index
+            indices_output[i, j, k] = nearest_index
 
         if interface_distance_field_output is not None or interface_indicator_output is not None:
             interface_distance = 0.5 * (second_minimum - minimum) if np.isfinite(second_minimum) else np.inf
 
             if interface_distance_field_output is not None:
-                interface_distance_field_output[p] = interface_distance
+                interface_distance_field_output[i, j, k] = interface_distance
 
             if interface_indicator_output is not None:
-                interface_indicator_output[p] = np.exp(-0.5 * (interface_distance / sigma) ** 2)
+                interface_indicator_output[i, j, k] = np.uint8(
+                    np.rint(255.0 * np.exp(-0.5 * (interface_distance / sigma) ** 2))
+                )
 
 
 @njit(parallel=True, cache=True)
