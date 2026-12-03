@@ -438,6 +438,12 @@ class DomainData:
         console.print(f"Displacement degrees of freedom: {displacements.size}")
         console.print(f"Initial displacement: {displacements[0, 0, 0]}")
 
+        with timed("Cubic B-spline validation"):
+            self._validate_cubic_displacement(displacements, control_spacing)
+
+        with timed("Ensuring displacement indicator region"):
+            self._ensure_displacement_region(displacements, cross_section_distance_field)
+
         indices, _, _ = self._compute_interface_fields(
             cross_section_distance_field,
             shape=tuple(self._grid_shape),
@@ -679,81 +685,218 @@ class DomainData:
         return translation, cost
 
     def _build_displacement_control_grid(self, target_spacing: float = 0.1) -> tuple[np.ndarray, np.ndarray]:
-        """Build a regular displacement control grid using a target spacing in mm."""
-
+        """Build a uniform cubic B-spline control grid with exterior support."""
         if not np.isfinite(target_spacing) or target_spacing <= 0:
             raise ValueError("Target control grid spacing must be finite and positive.")
 
         domain_size = self._grid_shape - 1
-
         if np.any(domain_size <= 0):
             raise ValueError("The displacement control grid requires a three-dimensional domain.")
 
         n_cells = np.ceil(domain_size * self._precision / target_spacing).astype(int)
-
         control_spacing = domain_size / n_cells
-        control_shape = tuple(n_cells + 1)
-
-        displacements = np.empty((*control_shape, 3), dtype=np.float64)
+        displacements = np.empty((*tuple(n_cells + 3), 3), dtype=np.float64)
         displacements[:] = self._translation
 
         return displacements, control_spacing
 
     @staticmethod
     def _compute_neo_hookean_energy_and_gradient(
-        displacements: np.ndarray, control_spacing: np.ndarray, beta: float
+        displacements: np.ndarray, control_spacing: np.ndarray, beta: float, quadrature_order: int = 3
     ) -> tuple[float, np.ndarray]:
-        n_cells = np.asarray(displacements.shape[:3]) - 1
+        """Evaluate the domain-averaged elastic energy and its coefficient gradient."""
+        n_cells = np.asarray(displacements.shape[:3]) - 3
+        gauss_coordinates, gauss_weights = np.polynomial.legendre.leggauss(quadrature_order)
+        gauss_coordinates = 0.5 * (gauss_coordinates + 1.0)
+        gauss_weights *= 0.5
 
-        gauss_coordinates = 0.5 + np.array([-1.0, 1.0]) / (2.0 * np.sqrt(3.0))
-
-        axes = [
-            (np.arange(n)[:, None] + gauss_coordinates).ravel() * h
-            for n, h in zip(n_cells, control_spacing, strict=True)
-        ]
-
-        gauss_points = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+        cells = np.indices(tuple(n_cells)).reshape(3, -1).T
+        quadrature_indices = np.indices((quadrature_order,) * 3).reshape(3, -1).T
+        local_points = gauss_coordinates[quadrature_indices]
+        integration_weights = np.prod(gauss_weights[quadrature_indices], axis=1)
+        gauss_points = (cells[:, None, :] + local_points[None, :, :]) * control_spacing
 
         F = np.array(
-            [_compute_deformation_gradient(displacements, control_spacing, x, y, z) for x, y, z in gauss_points]
-        )
-
+            [
+                _compute_deformation_gradient(displacements, control_spacing, x, y, z)
+                for x, y, z in gauss_points.reshape(-1, 3)
+            ]
+        ).reshape(len(cells), len(local_points), 3, 3)
         jacobian = np.linalg.det(F)
 
         if np.any(~np.isfinite(jacobian)) or np.any(jacobian <= 0.0):
             return np.inf, np.full_like(displacements, np.nan)
 
         log_jacobian = np.log(jacobian)
-
         energy = 0.5 * (np.sum(F * F, axis=(-2, -1)) - 3.0) - log_jacobian + 0.5 * beta * log_jacobian**2
+        P = F + (beta * log_jacobian - 1.0)[..., None, None] * np.linalg.inv(F).swapaxes(-1, -2)
 
-        P = F + (beta * log_jacobian - 1.0)[:, None, None] * np.linalg.inv(F).swapaxes(-1, -2)
-
-        local_coordinates = gauss_points / control_spacing
-        cell_indices = np.floor(local_coordinates).astype(int)
-        local_coordinates -= cell_indices
-
-        offsets = np.indices((2, 2, 2)).reshape(3, -1).T
-        node_indices = cell_indices[:, None, :] + offsets[None, :, :]
-
-        weights = np.where(offsets[None, :, :], local_coordinates[:, None, :], 1.0 - local_coordinates[:, None, :])
-        derivatives = (2.0 * offsets - 1.0) / control_spacing
-
+        basis = np.array([_cubic_bspline_basis(t) for t in gauss_coordinates])
+        offsets = np.indices((4, 4, 4)).reshape(3, -1).T
+        weights = basis[quadrature_indices[:, None, :], 0, offsets[None, :, :]]
+        derivatives = basis[quadrature_indices[:, None, :], 1, offsets[None, :, :]] / control_spacing
         shape_function_gradients = np.empty_like(weights)
+        shape_function_gradients[..., 0] = derivatives[..., 0] * weights[..., 1] * weights[..., 2]
+        shape_function_gradients[..., 1] = weights[..., 0] * derivatives[..., 1] * weights[..., 2]
+        shape_function_gradients[..., 2] = weights[..., 0] * weights[..., 1] * derivatives[..., 2]
 
-        shape_function_gradients[..., 0] = derivatives[:, 0] * weights[..., 1] * weights[..., 2]
-        shape_function_gradients[..., 1] = weights[..., 0] * derivatives[:, 1] * weights[..., 2]
-        shape_function_gradients[..., 2] = weights[..., 0] * weights[..., 1] * derivatives[:, 2]
-
-        contributions = np.einsum("qij,qaj->qai", P, shape_function_gradients)
-
+        contributions = np.einsum("eqij,qaj,q->eai", P, shape_function_gradients, integration_weights, optimize=True)
+        node_indices = cells[:, None, :] + offsets[None, :, :]
         gradient = np.zeros_like(displacements)
-
         np.add.at(gradient, tuple(node_indices.reshape(-1, 3).T), contributions.reshape(-1, 3))
+        gradient /= len(cells)
 
-        gradient /= len(gauss_points)
+        return float(np.mean(energy @ integration_weights)), gradient
 
-        return float(np.mean(energy)), gradient
+    @staticmethod
+    def _displacement_indicator_region(
+        displacements: np.ndarray, grid_shape: np.ndarray
+    ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+        """Bound every mapped voxel and its interpolation stencil conservatively."""
+        if not np.all(np.isfinite(displacements)):
+            raise ValueError("Displacement coefficients must be finite.")
+
+        lower = np.floor(displacements.min(axis=(0, 1, 2))).astype(np.int64) - 1
+        upper = np.ceil(grid_shape - 1 + displacements.max(axis=(0, 1, 2))).astype(np.int64) + 2
+        return tuple(upper - lower), tuple(lower)
+
+    def _ensure_displacement_region(self, displacements: np.ndarray, cross_section_distance_field: np.ndarray) -> None:
+        """Extend the cached indicator to cover all mapped voxel coordinates."""
+        assert self._interface_indicator is not None
+        shape, origin = self._displacement_indicator_region(displacements, self._grid_shape)
+        self._interface_indicator, self._interface_origin = self._ensure_interface_indicator_region(
+            self._interface_indicator, self._interface_origin, cross_section_distance_field, shape, origin
+        )
+
+    def _validate_cubic_displacement(self, displacements: np.ndarray, control_spacing: np.ndarray) -> None:
+        """Validate the spline kinematics, regularisation and indicator coverage."""
+        rng = np.random.default_rng(42)
+        n_cells = np.asarray(displacements.shape[:3]) - 3
+        domain_size = n_cells * control_spacing
+        coefficient_coordinates = (
+            np.moveaxis(np.indices(displacements.shape[:3], dtype=np.float64), 0, -1) - 1.0
+        ) * control_spacing
+        corners = np.indices((2, 2, 2)).reshape(3, -1).T * domain_size
+        points = np.vstack((rng.uniform(0.0, domain_size, size=(1000, 3)), corners))
+
+        basis = np.array([_cubic_bspline_basis(t) for t in np.linspace(0.0, 1.0, 101)])
+        np.testing.assert_allclose(basis[:, 0].sum(axis=1), 1.0, rtol=0, atol=1e-14)
+        np.testing.assert_allclose(basis[:, 1].sum(axis=1), 0.0, rtol=0, atol=1e-14)
+        assert np.all(basis[:, 0] >= 0.0)
+
+        affine_gradient = np.array([[1.1, 0.2, 0.0], [0.0, 0.9, 0.05], [0.0, 0.0, 1.15]])
+        affine_displacements = coefficient_coordinates @ (affine_gradient - np.eye(3)).T + self._translation
+        values = np.array(
+            [_interpolate_displacement(affine_displacements, control_spacing, *point) for point in points]
+        )
+        gradients = np.array(
+            [_compute_deformation_gradient(affine_displacements, control_spacing, *point) for point in points]
+        )
+        np.testing.assert_allclose(
+            values, points @ (affine_gradient - np.eye(3)).T + self._translation, rtol=0, atol=1e-10
+        )
+        np.testing.assert_allclose(gradients, np.broadcast_to(affine_gradient, gradients.shape), rtol=0, atol=1e-12)
+        console.print("Affine displacement and deformation gradient: passed (including corners)")
+
+        beta = 1.0
+        angle = np.pi / 4.0
+        rotation = np.array(
+            [[np.cos(angle), -np.sin(angle), 0.0], [np.sin(angle), np.cos(angle), 0.0], [0.0, 0.0, 1.0]]
+        )
+        cases = {
+            "Translation": (np.eye(3), 0.0),
+            "Rotation": (rotation, 0.0),
+            "Stretching": (np.diag([1.2, 1.0, 1.0]), 0.22 - np.log(1.2) + 0.5 * np.log(1.2) ** 2),
+            "Compression": (np.diag([0.8, 1.0, 1.0]), -0.18 - np.log(0.8) + 0.5 * np.log(0.8) ** 2),
+            "Shear": (np.array([[1.0, 0.2, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), 0.02),
+            "Inversion": (np.diag([-1.0, 1.0, 1.0]), np.inf),
+        }
+        for name, (F, expected_energy) in cases.items():
+            coefficients = coefficient_coordinates @ (F - np.eye(3)).T + self._translation
+            energy, gradient = self._compute_neo_hookean_energy_and_gradient(coefficients, control_spacing, beta)
+            np.testing.assert_allclose(energy, expected_energy, rtol=0, atol=1e-10)
+            if name in ("Translation", "Rotation"):
+                np.testing.assert_allclose(gradient, 0.0, rtol=0, atol=1e-10)
+            console.print(f"{name}: {energy:.10f}")
+
+        test_displacements = displacements + rng.normal(0.0, 0.03 * control_spacing.min(), size=displacements.shape)
+        interior_points = rng.uniform(0.05 * domain_size, 0.95 * domain_size, size=(100, 3))
+        epsilon = 1e-4 * min(1.0, control_spacing.min())
+        analytical = np.array(
+            [_compute_deformation_gradient(test_displacements, control_spacing, *point) for point in interior_points]
+        )
+        numerical = np.empty_like(analytical)
+        for axis in range(3):
+            delta = epsilon * np.eye(3)[axis]
+            plus = np.array(
+                [
+                    _interpolate_displacement(test_displacements, control_spacing, *point)
+                    for point in interior_points + delta
+                ]
+            )
+            minus = np.array(
+                [
+                    _interpolate_displacement(test_displacements, control_spacing, *point)
+                    for point in interior_points - delta
+                ]
+            )
+            numerical[..., axis] = (plus - minus) / (2.0 * epsilon)
+        numerical += np.eye(3)
+        np.testing.assert_allclose(analytical, numerical, rtol=0, atol=1e-8)
+        console.print(f"Maximum spatial gradient error: {np.max(np.abs(analytical - numerical)):.3e}")
+
+        for axis in range(3):
+            if n_cells[axis] < 2:
+                continue
+            knot = domain_size * 0.37
+            knot[axis] = control_spacing[axis]
+            delta = 1e-6 * control_spacing[axis] * np.eye(3)[axis]
+            left = _compute_deformation_gradient(test_displacements, control_spacing, *(knot - delta))
+            right = _compute_deformation_gradient(test_displacements, control_spacing, *(knot + delta))
+            np.testing.assert_allclose(left, right, rtol=0, atol=1e-5)
+
+        energy, gradient = self._compute_neo_hookean_energy_and_gradient(test_displacements, control_spacing, beta)
+        assert np.isfinite(energy)
+        errors = []
+        for _ in range(10):
+            direction = rng.normal(size=displacements.shape)
+            direction /= np.linalg.norm(direction)
+            plus, _ = self._compute_neo_hookean_energy_and_gradient(
+                test_displacements + epsilon * direction, control_spacing, beta
+            )
+            minus, _ = self._compute_neo_hookean_energy_and_gradient(
+                test_displacements - epsilon * direction, control_spacing, beta
+            )
+            numerical_derivative = (plus - minus) / (2.0 * epsilon)
+            analytical_derivative = np.sum(gradient * direction)
+            np.testing.assert_allclose(analytical_derivative, numerical_derivative, rtol=1e-5, atol=1e-9)
+            errors.append(abs(analytical_derivative - numerical_derivative))
+        np.testing.assert_allclose(gradient.sum(axis=(0, 1, 2)), 0.0, rtol=0, atol=1e-10)
+        console.print(f"Maximum elastic directional derivative error: {max(errors):.3e}")
+
+        higher_order_energy, higher_order_gradient = self._compute_neo_hookean_energy_and_gradient(
+            test_displacements, control_spacing, beta, quadrature_order=4
+        )
+        console.print(f"Quadrature energy difference (3 vs 4): {abs(energy - higher_order_energy):.3e}")
+        console.print(
+            f"Quadrature gradient difference (3 vs 4): {np.linalg.norm(gradient - higher_order_gradient):.3e}"
+        )
+
+        shape, origin = self._displacement_indicator_region(test_displacements, self._grid_shape)
+        mapped = points + np.array(
+            [_interpolate_displacement(test_displacements, control_spacing, *point) for point in points]
+        )
+        local = mapped - np.asarray(origin)
+        assert np.all(local >= -1e-10)
+        assert np.all(np.floor(local + 1e-10) + 1 < np.asarray(shape))
+        console.print("Adaptive indicator coverage: passed")
+
+        for _ in range(2):
+            with timed("Neo-Hookean energy and gradient"):
+                energy, gradient = self._compute_neo_hookean_energy_and_gradient(
+                    test_displacements, control_spacing, beta
+                )
+            console.print(f"Elastic energy: {energy:.10f}; gradient norm: {np.linalg.norm(gradient):.10f}")
 
     def _compute_labeled_voxelisation(self, nearest_sweep_indices: np.ndarray) -> np.ndarray:
         with timed("Idealised labelled voxelisation"):
@@ -1217,55 +1360,102 @@ def _compute_translation_sensitivities_kernel(
 
 
 @njit(inline="always")
+def _cubic_bspline_basis(t: float) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float]]:
+    """Evaluate uniform cubic basis functions and their parametric derivatives."""
+    t2 = t * t
+    t3 = t2 * t
+    r = 1.0 - t
+    weights = (
+        r * r * r / 6.0,
+        (4.0 - 6.0 * t2 + 3.0 * t3) / 6.0,
+        (1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3) / 6.0,
+        t3 / 6.0,
+    )
+    derivatives = (-0.5 * r * r, 1.5 * t2 - 2.0 * t, 0.5 + t - 1.5 * t2, 0.5 * t2)
+    return weights, derivatives
+
+
+@njit(inline="always")
+def _control_cell_coordinate(x: float, spacing: float, n_cells: int) -> tuple[int, float]:
+    """Locate a coordinate in the physical control-cell domain."""
+    q = min(max(x / spacing, 0.0), float(n_cells))
+    i = min(int(np.floor(q)), n_cells - 1)
+    return i, q - i
+
+
+@njit(inline="always")
+def _evaluate_displacement_and_gradient(
+    displacements: np.ndarray,
+    control_spacing: np.ndarray,
+    x: float,
+    y: float,
+    z: float,
+    compute_displacement: bool = True,
+    compute_gradient: bool = True,
+) -> tuple[tuple[float, float, float], np.ndarray]:
+    """Evaluate the spline displacement and deformation gradient on the domain."""
+    hx, hy, hz = control_spacing
+    nx, ny, nz = displacements.shape[:3]
+    i, xi = _control_cell_coordinate(x, hx, nx - 3)
+    j, eta = _control_cell_coordinate(y, hy, ny - 3)
+    k, zeta = _control_cell_coordinate(z, hz, nz - 3)
+    wx, dx = _cubic_bspline_basis(xi)
+    wy, dy = _cubic_bspline_basis(eta)
+    wz, dz = _cubic_bspline_basis(zeta)
+
+    ux = displacements[i, j, k, 0]
+    uy = displacements[i, j, k, 1]
+    uz = displacements[i, j, k, 2]
+    F = np.eye(3, dtype=np.float64)
+
+    for a in range(4):
+        for b in range(4):
+            for c in range(4):
+                if compute_displacement:
+                    weight = wx[a] * wy[b] * wz[c]
+                    ux += weight * (displacements[i + a, j + b, k + c, 0] - displacements[i, j, k, 0])
+                    uy += weight * (displacements[i + a, j + b, k + c, 1] - displacements[i, j, k, 1])
+                    uz += weight * (displacements[i + a, j + b, k + c, 2] - displacements[i, j, k, 2])
+
+                if compute_gradient:
+                    dN_dx = dx[a] * wy[b] * wz[c] / hx
+                    dN_dy = wx[a] * dy[b] * wz[c] / hy
+                    dN_dz = wx[a] * wy[b] * dz[c] / hz
+
+                    for d in range(3):
+                        value = displacements[i + a, j + b, k + c, d] - displacements[i, j, k, d]
+                        F[d, 0] += value * dN_dx
+                        F[d, 1] += value * dN_dy
+                        F[d, 2] += value * dN_dz
+
+    return (ux, uy, uz), F
+
+
+@njit(inline="always")
 def _interpolate_displacement(
     displacements: np.ndarray, control_spacing: np.ndarray, x: float, y: float, z: float
 ) -> tuple[float, float, float]:
-    nx, ny, nz = displacements.shape[:3]
-
-    x /= control_spacing[0]
-    y /= control_spacing[1]
-    z /= control_spacing[2]
-
-    i = min(int(np.floor(x)), nx - 2)
-    j = min(int(np.floor(y)), ny - 2)
-    k = min(int(np.floor(z)), nz - 2)
-
-    xi = x - i
-    eta = y - j
-    zeta = z - k
-
-    ux = 0.0
-    uy = 0.0
-    uz = 0.0
-
-    for a in range(2):
-        wx = xi if a else 1.0 - xi
-
-        for b in range(2):
-            wy = eta if b else 1.0 - eta
-
-            for c in range(2):
-                wz = zeta if c else 1.0 - zeta
-
-                weight = wx * wy * wz
-
-                ux += weight * displacements[i + a, j + b, k + c, 0]
-                uy += weight * displacements[i + a, j + b, k + c, 1]
-                uz += weight * displacements[i + a, j + b, k + c, 2]
-
-    return ux, uy, uz
+    displacement, _ = _evaluate_displacement_and_gradient(displacements, control_spacing, x, y, z, True, False)
+    return displacement
 
 
 @njit(inline="always")
 def _compute_deformation_gradient(
     displacements: np.ndarray, control_spacing: np.ndarray, x: float, y: float, z: float
 ) -> np.ndarray:
-    nx, ny, nz = displacements.shape[:3]
-    hx, hy, hz = control_spacing
+    _, F = _evaluate_displacement_and_gradient(displacements, control_spacing, x, y, z, False, True)
+    return F
 
-    x /= hx
-    y /= hy
-    z /= hz
+
+@njit(inline="always")
+def _interpolate_indicator_and_gradient(
+    indicator: np.ndarray, x: float, y: float, z: float
+) -> tuple[float, float, float, float]:
+    """Evaluate the trilinear indicator and its spatial gradient in voxel coordinates."""
+    nx, ny, nz = indicator.shape
+
+    if x < 0.0 or y < 0.0 or z < 0.0 or x > nx - 1 or y > ny - 1 or z > nz - 1:
+        return 0.0, 0.0, 0.0, 0.0
 
     i = min(int(np.floor(x)), nx - 2)
     j = min(int(np.floor(y)), ny - 2)
@@ -1275,32 +1465,57 @@ def _compute_deformation_gradient(
     eta = y - j
     zeta = z - k
 
-    F = np.eye(3, dtype=np.float64)
+    v000 = float(indicator[i, j, k])
+    v001 = float(indicator[i, j, k + 1])
+    v010 = float(indicator[i, j + 1, k])
+    v011 = float(indicator[i, j + 1, k + 1])
+    v100 = float(indicator[i + 1, j, k])
+    v101 = float(indicator[i + 1, j, k + 1])
+    v110 = float(indicator[i + 1, j + 1, k])
+    v111 = float(indicator[i + 1, j + 1, k + 1])
 
-    for a in range(2):
-        wx = xi if a else 1.0 - xi
-        dwx = (1.0 if a else -1.0) / hx
+    v00 = (1.0 - zeta) * v000 + zeta * v001
+    v01 = (1.0 - zeta) * v010 + zeta * v011
+    v10 = (1.0 - zeta) * v100 + zeta * v101
+    v11 = (1.0 - zeta) * v110 + zeta * v111
 
-        for b in range(2):
-            wy = eta if b else 1.0 - eta
-            dwy = (1.0 if b else -1.0) / hy
+    v0 = (1.0 - eta) * v00 + eta * v01
+    v1 = (1.0 - eta) * v10 + eta * v11
 
-            for c in range(2):
-                wz = zeta if c else 1.0 - zeta
-                dwz = (1.0 if c else -1.0) / hz
+    value = (1.0 - xi) * v0 + xi * v1
 
-                dN_dx = dwx * wy * wz
-                dN_dy = wx * dwy * wz
-                dN_dz = wx * wy * dwz
+    dx = v1 - v0
 
-                for d in range(3):
-                    displacement = displacements[i + a, j + b, k + c, d]
+    dy = (1.0 - xi) * (v01 - v00) + xi * (v11 - v10)
 
-                    F[d, 0] += displacement * dN_dx
-                    F[d, 1] += displacement * dN_dy
-                    F[d, 2] += displacement * dN_dz
+    dz0 = (1.0 - eta) * (v001 - v000) + eta * (v011 - v010)
+    dz1 = (1.0 - eta) * (v101 - v100) + eta * (v111 - v110)
 
-    return F
+    dz = (1.0 - xi) * dz0 + xi * dz1
+
+    return value, dx, dy, dz
+
+
+@njit(inline="always")
+def _compute_jacobian_and_cofactor(F: np.ndarray) -> tuple[float, np.ndarray]:
+    """Compute the Jacobian determinant and cofactor matrix."""
+    C = np.empty((3, 3), dtype=np.float64)
+
+    C[0, 0] = F[1, 1] * F[2, 2] - F[1, 2] * F[2, 1]
+    C[0, 1] = F[1, 2] * F[2, 0] - F[1, 0] * F[2, 2]
+    C[0, 2] = F[1, 0] * F[2, 1] - F[1, 1] * F[2, 0]
+
+    C[1, 0] = F[0, 2] * F[2, 1] - F[0, 1] * F[2, 2]
+    C[1, 1] = F[0, 0] * F[2, 2] - F[0, 2] * F[2, 0]
+    C[1, 2] = F[0, 1] * F[2, 0] - F[0, 0] * F[2, 1]
+
+    C[2, 0] = F[0, 1] * F[1, 2] - F[0, 2] * F[1, 1]
+    C[2, 1] = F[0, 2] * F[1, 0] - F[0, 0] * F[1, 2]
+    C[2, 2] = F[0, 0] * F[1, 1] - F[0, 1] * F[1, 0]
+
+    jacobian = F[0, 0] * C[0, 0] + F[0, 1] * C[0, 1] + F[0, 2] * C[0, 2]
+
+    return jacobian, C
 
 
 @njit(parallel=True, cache=True)
