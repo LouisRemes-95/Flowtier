@@ -34,6 +34,8 @@ class DomainData:
         self._build_initial_cross_section()
         self._build_centerline_dependencies(center_lines_path)
 
+        self._translation = np.zeros(3, dtype=int)
+
     @property
     def precision(self) -> float:
         return self._precision
@@ -417,12 +419,16 @@ class DomainData:
         with timed("Global translation optimisation"):
             translation, cost = self._optimise_translation(cross_section_distance_field)
 
+        if np.isfinite(cost):
+            self._translation = translation
+
         console.print(f"Optimal translation: {translation}")
         console.print(f"Optimal cost: {cost:.8f}")
 
         indices, _, _ = self._compute_interface_fields(
             cross_section_distance_field,
             shape=tuple(self._grid_shape),
+            origin=tuple(translation),
             compute_distance_field=False,
             compute_indicator=False,
         )
@@ -564,12 +570,13 @@ class DomainData:
     ) -> tuple[np.ndarray, float]:
         """Minimise the integer translation cost using expanding line searches."""
 
-        translation = np.zeros(3, dtype=int)
+        translation = self._translation.copy()
 
         assert self._interface_indicator is not None
 
         cost = self._compute_translation_cost(translation, self._interface_indicator, self._interface_origin)
 
+        console.print(f"Initial translation: {translation}")
         console.print(f"Initial translation cost: {cost:.8f}")
 
         for iteration in range(max_iterations):
