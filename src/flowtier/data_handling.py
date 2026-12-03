@@ -444,6 +444,103 @@ class DomainData:
         with timed("Ensuring displacement indicator region"):
             self._ensure_displacement_region(displacements, cross_section_distance_field)
 
+        rng = np.random.default_rng(42)
+
+        test_displacements = displacements + rng.normal(0.0, 5.0, size=displacements.shape)
+
+        with timed("Deformation kernel compilation"):
+            _benchmark_deformation_kernel(test_displacements, control_spacing, np.array([4, 4, 4]))
+
+        for size in (32, 64, 128, 256):
+            benchmark_shape = np.minimum(self._grid_shape, size)
+            n_voxels = int(np.prod(benchmark_shape))
+
+            console.print(f"Benchmark shape: {tuple(benchmark_shape)}")
+            console.print(f"Number of voxels: {n_voxels:,}")
+
+            with timed("Nonuniform deformation benchmark"):
+                displacement_sum, jacobian_sum, cofactor_sum = _benchmark_deformation_kernel(
+                    test_displacements, control_spacing, benchmark_shape
+                )
+
+            console.print(f"Average displacement sum: {displacement_sum:.10f}")
+            console.print(f"Average Jacobian: {jacobian_sum:.10f}")
+            console.print(f"Average cofactor sum: {cofactor_sum:.10f}")
+
+        n_voxels = int(np.prod(self._grid_shape))
+
+        rng = np.random.default_rng(42)
+
+        test_displacements = displacements + rng.normal(0.0, 5.0, size=displacements.shape)
+
+        for name, coefficients in (
+            ("Uniform deformation", displacements),
+            ("Nonuniform deformation", test_displacements),
+        ):
+            with timed("Ensuring displacement indicator region"):
+                self._ensure_displacement_region(coefficients, cross_section_distance_field)
+
+            assert self._interface_indicator is not None
+
+            with timed("Indicator sparsity"):
+                nonzero_count = np.count_nonzero(self._interface_indicator)
+                indicator_fraction = nonzero_count / self._interface_indicator.size
+
+            with timed("Active control cell detection"):
+                active_cells, active_voxel_count = self._compute_active_control_cells(
+                    coefficients, control_spacing, self._grid_shape, self._interface_indicator, self._interface_origin
+                )
+
+            active_cell_count = np.count_nonzero(active_cells)
+            active_fraction = active_voxel_count / n_voxels
+
+            console.print(f"Deformation: {name}")
+            console.print(f"Indicator shape: {self._interface_indicator.shape}")
+            console.print(f"Nonzero indicator voxels: {nonzero_count:,}")
+            console.print(f"Indicator occupancy: {indicator_fraction:.2%}")
+            console.print(f"Active control cells: {active_cell_count:,} / {active_cells.size:,}")
+            console.print(f"Active voxels: {active_voxel_count:,} / {n_voxels:,}")
+            console.print(f"Active voxel fraction: {active_fraction:.2%}")
+            console.print(f"Excluded voxel fraction: {1.0 - active_fraction:.2%}")
+            console.print(f"Estimated deformation evaluation time: {29.9 * active_fraction:.3f} s")
+
+        with timed("Active control cell validation"):
+            test_grid_shape = np.array([21, 21, 21])
+            test_spacing = np.array([10.0, 10.0, 10.0])
+
+            test_coefficients = np.zeros((5, 5, 5, 3))
+
+            test_origin = np.array([-2, -2, -2])
+            test_indicator = np.zeros((25, 25, 25), dtype=np.uint8)
+
+            cells, count = self._compute_active_control_cells(
+                test_coefficients, test_spacing, test_grid_shape, test_indicator, test_origin
+            )
+
+            assert not np.any(cells)
+            assert count == 0
+
+            test_indicator[5, 5, 5] = 255
+
+            cells, count = self._compute_active_control_cells(
+                test_coefficients, test_spacing, test_grid_shape, test_indicator, test_origin
+            )
+
+            assert np.count_nonzero(cells) == 1
+            assert cells[0, 0, 0]
+            assert count == 1000
+
+            test_indicator.fill(255)
+
+            cells, count = self._compute_active_control_cells(
+                test_coefficients, test_spacing, test_grid_shape, test_indicator, test_origin
+            )
+
+            assert np.all(cells)
+            assert count == np.prod(test_grid_shape)
+
+            console.print("Empty, sparse and dense indicator validation: passed")
+
         indices, _, _ = self._compute_interface_fields(
             cross_section_distance_field,
             shape=tuple(self._grid_shape),
@@ -759,6 +856,68 @@ class DomainData:
         lower = np.floor(displacements.min(axis=(0, 1, 2))).astype(np.int64) - 1
         upper = np.ceil(grid_shape - 1 + displacements.max(axis=(0, 1, 2))).astype(np.int64) + 2
         return tuple(upper - lower), tuple(lower)
+
+    @staticmethod
+    def _compute_active_control_cells(
+        displacements: np.ndarray,
+        control_spacing: np.ndarray,
+        grid_shape: np.ndarray,
+        interface_indicator: np.ndarray,
+        interface_origin: np.ndarray,
+    ) -> tuple[np.ndarray, int]:
+        """Identify control cells that may contribute to the registration objective."""
+        n_cells = np.asarray(displacements.shape[:3]) - 3
+
+        active_cells = np.zeros(tuple(n_cells), dtype=bool)
+
+        axis_cell_indices = [
+            np.minimum(np.floor(np.arange(n) / h).astype(int), c - 1)
+            for n, h, c in zip(grid_shape, control_spacing, n_cells, strict=True)
+        ]
+
+        axis_boundaries = [
+            np.searchsorted(indices, np.arange(c + 1)) for indices, c in zip(axis_cell_indices, n_cells, strict=True)
+        ]
+
+        cell_boundaries = [np.column_stack((boundaries[:-1], boundaries[1:])) for boundaries in axis_boundaries]
+
+        indicator_shape = np.asarray(interface_indicator.shape)
+
+        active_voxel_count = 0
+
+        for i, j, k in np.ndindex(*n_cells):
+            voxel_bounds = np.array(
+                [
+                    cell_boundaries[0][i],
+                    cell_boundaries[1][j],
+                    cell_boundaries[2][k],
+                ]
+            )
+
+            voxel_lower = voxel_bounds[:, 0]
+            voxel_upper = voxel_bounds[:, 1] - 1
+
+            if np.any(voxel_upper < voxel_lower):
+                continue
+
+            local_displacements = displacements[i : i + 4, j : j + 4, k : k + 4]
+
+            displacement_lower = local_displacements.min(axis=(0, 1, 2))
+            displacement_upper = local_displacements.max(axis=(0, 1, 2))
+
+            lower = np.floor(voxel_lower + displacement_lower).astype(int) - interface_origin - 1
+            upper = np.ceil(voxel_upper + displacement_upper).astype(int) - interface_origin + 2
+
+            if np.any(lower < 0) or np.any(upper > indicator_shape):
+                raise ValueError("Insufficient interface indicator coverage.")
+
+            slices = tuple(slice(low, up) for low, up in zip(lower, upper, strict=True))
+
+            if np.any(interface_indicator[slices]):
+                active_cells[i, j, k] = True
+                active_voxel_count += int(np.prod(voxel_upper - voxel_lower + 1))
+
+        return active_cells, active_voxel_count
 
     def _ensure_displacement_region(self, displacements: np.ndarray, cross_section_distance_field: np.ndarray) -> None:
         """Extend the cached indicator to cover all mapped voxel coordinates."""
@@ -1383,7 +1542,7 @@ def _control_cell_coordinate(x: float, spacing: float, n_cells: int) -> tuple[in
     return i, q - i
 
 
-@njit(inline="always")
+@njit(inline="never")
 def _evaluate_displacement_and_gradient(
     displacements: np.ndarray,
     control_spacing: np.ndarray,
@@ -1532,6 +1691,32 @@ def _benchmark_displacement_interpolation(
                 total += ux + uy + uz
 
     return total
+
+
+@njit(parallel=True, cache=True)
+def _benchmark_deformation_kernel(
+    displacements: np.ndarray, control_spacing: np.ndarray, grid_shape: np.ndarray
+) -> tuple[float, float, float]:
+    nx, ny, nz = grid_shape
+
+    displacement_sum = 0.0
+    jacobian_sum = 0.0
+    cofactor_sum = 0.0
+
+    for i in prange(nx):
+        for j in range(ny):
+            for k in range(nz):
+                displacement, F = _evaluate_displacement_and_gradient(displacements, control_spacing, i, j, k)
+
+                jacobian, cofactor = _compute_jacobian_and_cofactor(F)
+
+                displacement_sum += displacement[0] + displacement[1] + displacement[2]
+                jacobian_sum += jacobian
+                cofactor_sum += np.sum(cofactor)
+
+    n_voxels = nx * ny * nz
+
+    return displacement_sum / n_voxels, jacobian_sum / n_voxels, cofactor_sum / n_voxels
 
 
 _CORNERS = np.array(
