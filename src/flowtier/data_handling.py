@@ -429,6 +429,20 @@ class DomainData:
 
         console.print(f"Optimal translation: {translation}, cost={cost:.8f}")
 
+        displacements, control_spacing = self._build_displacement_control_grid()
+
+        basis = self._precompute_bspline_basis(self._grid_shape, displacements.shape[:3], control_spacing)
+
+        mu = 10_000.0
+        beta = 1.0
+
+        with timed("Initial regularised objective"):
+            objective, gradient = self._compute_objective_and_gradient(
+                displacements, control_spacing, basis, cross_section_distance_field, mu, beta
+            )
+
+        console.print(f"Initial objective: {objective:.8f}, gradient norm={np.linalg.norm(gradient):.8f}")
+
         with timed("Labelled voxelisation"):
             indices, _, _ = self._compute_interface_fields(
                 cross_section_distance_field,
@@ -809,6 +823,35 @@ class DomainData:
             self._void_distance_field,
             self._quadratic_coefficient,
         )
+
+    def _compute_objective_and_gradient(
+        self,
+        displacements: np.ndarray,
+        control_spacing: np.ndarray,
+        basis: tuple,
+        cross_section_distance_field: np.ndarray,
+        mu: float,
+        beta: float = 1.0,
+    ) -> tuple[float, np.ndarray]:
+        """Evaluate the regularised registration objective and its analytical gradient."""
+        elastic_energy, elastic_gradient = self._compute_neo_hookean_energy_and_gradient(
+            displacements, control_spacing, beta
+        )
+
+        if not np.isfinite(elastic_energy):
+            return np.inf, np.full_like(displacements, np.nan)
+
+        registration_cost, registration_gradient = self._compute_registration_cost_and_gradient(
+            displacements, basis, cross_section_distance_field
+        )
+
+        if not np.isfinite(registration_cost):
+            return np.inf, np.full_like(displacements, np.nan)
+
+        cost = registration_cost + mu * elastic_energy
+        gradient = registration_gradient + mu * elastic_gradient
+
+        return cost, gradient
 
     def _compute_labeled_voxelisation(self, nearest_sweep_indices: np.ndarray) -> np.ndarray:
         labels = nearest_sweep_indices.astype(np.uint32) + 1
