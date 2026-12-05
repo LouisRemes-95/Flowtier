@@ -261,9 +261,8 @@ class DomainData:
 
     @staticmethod
     def _compute_cross_section_distance_field(cross_section: np.ndarray) -> np.ndarray:
-        with timed("Cross-section signed distance field"):
-            distance_field = edt.edt(~cross_section, parallel=4, black_border=False)
-            distance_field -= edt.edt(cross_section, parallel=4, black_border=True)
+        distance_field = edt.edt(~cross_section, parallel=4, black_border=False)
+        distance_field -= edt.edt(cross_section, parallel=4, black_border=True)
 
         return distance_field
 
@@ -410,14 +409,15 @@ class DomainData:
         if self._indicator_cross_section is None or not np.array_equal(cross_section, self._indicator_cross_section):
             self._indicator_cross_section = None
 
-            self._compute_interface_fields(
-                cross_section_distance_field,
-                shape=self._interface_indicator.shape,
-                origin=tuple(self._interface_origin),
-                compute_indices=False,
-                compute_distance_field=False,
-                indicator_output=self._interface_indicator,
-            )
+            with timed("Reference interface indicator"):
+                self._compute_interface_fields(
+                    cross_section_distance_field,
+                    shape=self._interface_indicator.shape,
+                    origin=tuple(self._interface_origin),
+                    compute_indices=False,
+                    compute_distance_field=False,
+                    indicator_output=self._interface_indicator,
+                )
 
             self._indicator_cross_section = cross_section.copy()
 
@@ -427,20 +427,22 @@ class DomainData:
         if np.isfinite(cost):
             self._translation = translation
 
-        console.print(f"Optimal translation: {translation}")
-        console.print(f"Optimal cost: {cost:.8f}")
+        console.print(f"Optimal translation: {translation}, cost={cost:.8f}")
 
-        indices, _, _ = self._compute_interface_fields(
-            cross_section_distance_field,
-            shape=tuple(self._grid_shape),
-            origin=tuple(translation),
-            compute_distance_field=False,
-            compute_indicator=False,
-        )
+        with timed("Labelled voxelisation"):
+            indices, _, _ = self._compute_interface_fields(
+                cross_section_distance_field,
+                shape=tuple(self._grid_shape),
+                origin=tuple(translation),
+                compute_distance_field=False,
+                compute_indicator=False,
+            )
 
-        assert indices is not None
+            assert indices is not None
 
-        return self._compute_labeled_voxelisation(indices)
+            labels = self._compute_labeled_voxelisation(indices)
+
+        return labels
 
     def _compute_interface_fields(
         self,
@@ -456,8 +458,7 @@ class DomainData:
     ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         n_voxels = int(np.prod(shape))
 
-        with timed("Retrieving centerline candidates"):
-            closest = self._get_nearest_centerline_indices_in_region(shape, origin)
+        closest = self._get_nearest_centerline_indices_in_region(shape, origin)
 
         nearest_sweep_indices = np.empty(shape, dtype=closest.dtype) if compute_indices else None
         interface_distance_field = np.empty(shape, dtype=np.float32) if compute_distance_field else None
@@ -467,21 +468,20 @@ class DomainData:
             else None
         )
 
-        with timed("Interface fields"):
-            for start in range(0, n_voxels, chunk_size):
-                stop = min(start + chunk_size, n_voxels)
-                _compute_interface_fields_kernel(
-                    start,
-                    stop,
-                    closest,
-                    self._affine_projection_coefficients,
-                    cross_section_distance_field,
-                    nearest_sweep_indices,
-                    interface_distance_field,
-                    interface_indicator,
-                    sigma,
-                    *origin,
-                )
+        for start in range(0, n_voxels, chunk_size):
+            stop = min(start + chunk_size, n_voxels)
+            _compute_interface_fields_kernel(
+                start,
+                stop,
+                closest,
+                self._affine_projection_coefficients,
+                cross_section_distance_field,
+                nearest_sweep_indices,
+                interface_distance_field,
+                interface_indicator,
+                sigma,
+                *origin,
+            )
 
         return nearest_sweep_indices, interface_distance_field, interface_indicator
 
@@ -495,8 +495,7 @@ class DomainData:
     ) -> tuple[np.ndarray, np.ndarray]:
         shape, origin = _adaptive_voxel_region(interface_indicator, interface_origin, shape, origin, self._grid_shape)
 
-        with timed("Ensuring centerline region"):
-            self._ensure_nearest_centerline_indices_region(shape, origin, adaptive=False)
+        self._ensure_nearest_centerline_indices_region(shape, origin, adaptive=False)
 
         def compute_region(shape: tuple[int, int, int], origin: tuple[int, int, int], output: np.ndarray) -> None:
             self._compute_interface_fields(
@@ -547,10 +546,9 @@ class DomainData:
         if np.any(offset < 0) or np.any(offset + self._grid_shape > np.asarray(interface_indicator.shape)):
             raise ValueError("Insufficient interface indicator padding.")
 
-        with timed("Integer translation cost"):
-            return _compute_translation_cost_kernel(
-                interface_indicator, self._void_distance_field, offset, self._quadratic_coefficient
-            )
+        return _compute_translation_cost_kernel(
+            interface_indicator, self._void_distance_field, offset, self._quadratic_coefficient
+        )
 
     def _compute_translation_sensitivities(
         self, translation: np.ndarray, interface_indicator: np.ndarray, interface_origin: np.ndarray, step: int = 1
@@ -567,10 +565,9 @@ class DomainData:
         ):
             raise ValueError("Insufficient interface indicator padding.")
 
-        with timed("Translation sensitivities"):
-            return _compute_translation_sensitivities_kernel(
-                interface_indicator, self._void_distance_field, offset, step, self._quadratic_coefficient
-            )
+        return _compute_translation_sensitivities_kernel(
+            interface_indicator, self._void_distance_field, offset, step, self._quadratic_coefficient
+        )
 
     def _optimise_translation(
         self, cross_section_distance_field: np.ndarray, max_iterations: int = 100
@@ -583,8 +580,7 @@ class DomainData:
 
         cost = self._compute_translation_cost(translation, self._interface_indicator, self._interface_origin)
 
-        console.print(f"Initial translation: {translation}")
-        console.print(f"Initial translation cost: {cost:.8f}")
+        console.print(f"Initial translation: {translation}, cost={cost:.8f}")
 
         for iteration in range(max_iterations):
             self._interface_indicator, self._interface_origin = self._ensure_translation_region(
@@ -661,8 +657,6 @@ class DomainData:
 
             translation = best_translation
             cost = best_cost
-
-            console.print(f"Iteration {iteration + 1}: translation={translation}, cost={cost:.8f}")
 
         console.print(
             f"[bold yellow]⚠ Warning:[/bold yellow] Translation optimisation reached the maximum number of iterations ({max_iterations}) without confirmed convergence."
@@ -754,136 +748,6 @@ class DomainData:
             self._interface_indicator, self._interface_origin, cross_section_distance_field, shape, origin
         )
 
-    def _validate_cubic_displacement(self, displacements: np.ndarray, control_spacing: np.ndarray) -> None:
-        """Validate the spline kinematics, regularisation and indicator coverage."""
-        rng = np.random.default_rng(42)
-        n_cells = np.asarray(displacements.shape[:3]) - 3
-        domain_size = n_cells * control_spacing
-        coefficient_coordinates = (
-            np.moveaxis(np.indices(displacements.shape[:3], dtype=np.float64), 0, -1) - 1.0
-        ) * control_spacing
-        corners = np.indices((2, 2, 2)).reshape(3, -1).T * domain_size
-        points = np.vstack((rng.uniform(0.0, domain_size, size=(1000, 3)), corners))
-
-        basis = np.array([_cubic_bspline_basis(t) for t in np.linspace(0.0, 1.0, 101)])
-        np.testing.assert_allclose(basis[:, 0].sum(axis=1), 1.0, rtol=0, atol=1e-14)
-        np.testing.assert_allclose(basis[:, 1].sum(axis=1), 0.0, rtol=0, atol=1e-14)
-        assert np.all(basis[:, 0] >= 0.0)
-
-        affine_gradient = np.array([[1.1, 0.2, 0.0], [0.0, 0.9, 0.05], [0.0, 0.0, 1.15]])
-        affine_displacements = coefficient_coordinates @ (affine_gradient - np.eye(3)).T + self._translation
-        values = np.array(
-            [_interpolate_displacement(affine_displacements, control_spacing, *point) for point in points]
-        )
-        gradients = np.array(
-            [_compute_deformation_gradient(affine_displacements, control_spacing, *point) for point in points]
-        )
-        np.testing.assert_allclose(
-            values, points @ (affine_gradient - np.eye(3)).T + self._translation, rtol=0, atol=1e-10
-        )
-        np.testing.assert_allclose(gradients, np.broadcast_to(affine_gradient, gradients.shape), rtol=0, atol=1e-12)
-        console.print("Affine displacement and deformation gradient: passed (including corners)")
-
-        beta = 1.0
-        angle = np.pi / 4.0
-        rotation = np.array(
-            [[np.cos(angle), -np.sin(angle), 0.0], [np.sin(angle), np.cos(angle), 0.0], [0.0, 0.0, 1.0]]
-        )
-        cases = {
-            "Translation": (np.eye(3), 0.0),
-            "Rotation": (rotation, 0.0),
-            "Stretching": (np.diag([1.2, 1.0, 1.0]), 0.22 - np.log(1.2) + 0.5 * np.log(1.2) ** 2),
-            "Compression": (np.diag([0.8, 1.0, 1.0]), -0.18 - np.log(0.8) + 0.5 * np.log(0.8) ** 2),
-            "Shear": (np.array([[1.0, 0.2, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), 0.02),
-            "Inversion": (np.diag([-1.0, 1.0, 1.0]), np.inf),
-        }
-        for name, (F, expected_energy) in cases.items():
-            coefficients = coefficient_coordinates @ (F - np.eye(3)).T + self._translation
-            energy, gradient = self._compute_neo_hookean_energy_and_gradient(coefficients, control_spacing, beta)
-            np.testing.assert_allclose(energy, expected_energy, rtol=0, atol=1e-10)
-            if name in ("Translation", "Rotation"):
-                np.testing.assert_allclose(gradient, 0.0, rtol=0, atol=1e-10)
-            console.print(f"{name}: {energy:.10f}")
-
-        test_displacements = displacements + rng.normal(0.0, 0.03 * control_spacing.min(), size=displacements.shape)
-        interior_points = rng.uniform(0.05 * domain_size, 0.95 * domain_size, size=(100, 3))
-        epsilon = 1e-4 * min(1.0, control_spacing.min())
-        analytical = np.array(
-            [_compute_deformation_gradient(test_displacements, control_spacing, *point) for point in interior_points]
-        )
-        numerical = np.empty_like(analytical)
-        for axis in range(3):
-            delta = epsilon * np.eye(3)[axis]
-            plus = np.array(
-                [
-                    _interpolate_displacement(test_displacements, control_spacing, *point)
-                    for point in interior_points + delta
-                ]
-            )
-            minus = np.array(
-                [
-                    _interpolate_displacement(test_displacements, control_spacing, *point)
-                    for point in interior_points - delta
-                ]
-            )
-            numerical[..., axis] = (plus - minus) / (2.0 * epsilon)
-        numerical += np.eye(3)
-        np.testing.assert_allclose(analytical, numerical, rtol=0, atol=1e-8)
-        console.print(f"Maximum spatial gradient error: {np.max(np.abs(analytical - numerical)):.3e}")
-
-        for axis in range(3):
-            if n_cells[axis] < 2:
-                continue
-            knot = domain_size * 0.37
-            knot[axis] = control_spacing[axis]
-            delta = 1e-6 * control_spacing[axis] * np.eye(3)[axis]
-            left = _compute_deformation_gradient(test_displacements, control_spacing, *(knot - delta))
-            right = _compute_deformation_gradient(test_displacements, control_spacing, *(knot + delta))
-            np.testing.assert_allclose(left, right, rtol=0, atol=1e-5)
-
-        energy, gradient = self._compute_neo_hookean_energy_and_gradient(test_displacements, control_spacing, beta)
-        assert np.isfinite(energy)
-        errors = []
-        for _ in range(10):
-            direction = rng.normal(size=displacements.shape)
-            direction /= np.linalg.norm(direction)
-            plus, _ = self._compute_neo_hookean_energy_and_gradient(
-                test_displacements + epsilon * direction, control_spacing, beta
-            )
-            minus, _ = self._compute_neo_hookean_energy_and_gradient(
-                test_displacements - epsilon * direction, control_spacing, beta
-            )
-            numerical_derivative = (plus - minus) / (2.0 * epsilon)
-            analytical_derivative = np.sum(gradient * direction)
-            np.testing.assert_allclose(analytical_derivative, numerical_derivative, rtol=1e-5, atol=1e-9)
-            errors.append(abs(analytical_derivative - numerical_derivative))
-        np.testing.assert_allclose(gradient.sum(axis=(0, 1, 2)), 0.0, rtol=0, atol=1e-10)
-        console.print(f"Maximum elastic directional derivative error: {max(errors):.3e}")
-
-        higher_order_energy, higher_order_gradient = self._compute_neo_hookean_energy_and_gradient(
-            test_displacements, control_spacing, beta, quadrature_order=4
-        )
-        console.print(f"Quadrature energy difference (3 vs 4): {abs(energy - higher_order_energy):.3e}")
-        console.print(
-            f"Quadrature gradient difference (3 vs 4): {np.linalg.norm(gradient - higher_order_gradient):.3e}"
-        )
-
-        shape, origin = self._displacement_indicator_region(test_displacements, self._grid_shape)
-        mapped = points + np.array(
-            [_interpolate_displacement(test_displacements, control_spacing, *point) for point in points]
-        )
-        local = mapped - np.asarray(origin)
-        assert np.all(local >= -1e-10)
-        assert np.all(np.floor(local + 1e-10) + 1 < np.asarray(shape))
-        console.print("Adaptive indicator coverage: passed")
-
-        for _ in range(2):
-            with timed("Neo-Hookean energy and gradient"):
-                energy, gradient = self._compute_neo_hookean_energy_and_gradient(
-                    test_displacements, control_spacing, beta
-                )
-            console.print(f"Elastic energy: {energy:.10f}; gradient norm: {np.linalg.norm(gradient):.10f}")
-
     @staticmethod
     def _precompute_bspline_basis(
         grid_shape: np.ndarray, control_shape: tuple[int, int, int], control_spacing: np.ndarray
@@ -921,10 +785,34 @@ class DomainData:
 
         return values, gradients
 
+    def _compute_registration_cost_and_gradient(
+        self, displacements: np.ndarray, basis: tuple, cross_section_distance_field: np.ndarray
+    ) -> tuple[float, np.ndarray]:
+        """Evaluate the backward registration cost and its analytical coefficient gradient."""
+        self._ensure_displacement_region(displacements, cross_section_distance_field)
+
+        assert self._interface_indicator is not None
+
+        x_basis, y_basis, z_basis = basis
+
+        x_values, x_gradients = self._compute_bspline_x_contractions(displacements, *x_basis)
+
+        return _compute_registration_cost_and_gradient_kernel(
+            x_values,
+            x_gradients,
+            *x_basis,
+            *y_basis,
+            *z_basis,
+            displacements.shape[:3],
+            self._interface_indicator,
+            self._interface_origin,
+            self._void_distance_field,
+            self._quadratic_coefficient,
+        )
+
     def _compute_labeled_voxelisation(self, nearest_sweep_indices: np.ndarray) -> np.ndarray:
-        with timed("Idealised labelled voxelisation"):
-            labels = nearest_sweep_indices.astype(np.uint32) + 1
-            labels[self._void_distance_field <= 0] = 0
+        labels = nearest_sweep_indices.astype(np.uint32) + 1
+        labels[self._void_distance_field <= 0] = 0
 
         return labels
 
@@ -1542,41 +1430,50 @@ def _compute_jacobian_and_cofactor(F: np.ndarray) -> tuple[float, np.ndarray]:
 
 
 @njit(parallel=True, cache=True)
-def _benchmark_conditional_deformation_kernel(
+def _compute_registration_cost_and_gradient_kernel(
     x_values: np.ndarray,
     x_gradients: np.ndarray,
+    x_indices: np.ndarray,
+    x_weights: np.ndarray,
+    x_derivatives: np.ndarray,
     y_indices: np.ndarray,
     y_weights: np.ndarray,
     y_derivatives: np.ndarray,
     z_indices: np.ndarray,
     z_weights: np.ndarray,
     z_derivatives: np.ndarray,
+    control_shape: tuple[int, int, int],
     interface_indicator: np.ndarray,
     interface_origin: np.ndarray,
-    conditional: bool,
-) -> tuple[float, float, float, int, int]:
-    nx = x_values.shape[0]
-    ny = len(y_indices)
-    nz = len(z_indices)
+    void_distance_field: np.ndarray,
+    quadratic_coefficient: float,
+) -> tuple[float, np.ndarray]:
+    nx, ny, nz = void_distance_field.shape
+    cx, cy, cz = control_shape
 
-    weight_sum = 0.0
-    spatial_sum = 0.0
-    cofactor_sum = 0.0
-    active_count = 0
-    gradient_only_count = 0
+    numerator = 0.0
+    denominator = 0.0
+    invalid_count = 0
+
+    plane_numerator = np.zeros((nx, cy, cz, 2, 3), dtype=np.float64)
+    plane_denominator = np.zeros_like(plane_numerator)
 
     for i in prange(nx):
-        values = np.empty((x_values.shape[2], 3))
+        values = np.empty((cz, 3))
         gradients_x = np.empty_like(values)
         gradients_y = np.empty_like(values)
 
+        row_numerator = np.empty((cz, 3, 3))
+        row_denominator = np.empty_like(row_numerator)
+
         displacement = np.empty(3)
+        indicator_gradient = np.empty(3)
         F = np.empty((3, 3))
 
         for j in range(ny):
             jy = y_indices[j]
 
-            for c in range(x_values.shape[2]):
+            for c in range(cz):
                 for d in range(3):
                     value = 0.0
                     gradient_x = 0.0
@@ -1590,6 +1487,9 @@ def _benchmark_conditional_deformation_kernel(
                     values[c, d] = value
                     gradients_x[c, d] = gradient_x
                     gradients_y[c, d] = gradient_y
+
+            row_numerator.fill(0.0)
+            row_denominator.fill(0.0)
 
             for k in range(nz):
                 kz = z_indices[k]
@@ -1609,15 +1509,7 @@ def _benchmark_conditional_deformation_kernel(
                     k + displacement[2] - interface_origin[2],
                 )
 
-                active = indicator != 0.0 or dx != 0.0 or dy != 0.0 or dz != 0.0
-
-                if active:
-                    active_count += 1
-
-                    if indicator == 0.0:
-                        gradient_only_count += 1
-
-                if conditional and not active:
+                if indicator == 0.0 and dx == 0.0 and dy == 0.0 and dz == 0.0:
                     continue
 
                 for d in range(3):
@@ -1642,11 +1534,80 @@ def _benchmark_conditional_deformation_kernel(
 
                 jacobian, cofactor = _compute_jacobian_and_cofactor(F)
 
-                weight_sum += indicator * jacobian
-                spatial_sum += jacobian * (dx * dx + dy * dy + dz * dz)
-                cofactor_sum += indicator * np.sum(cofactor * cofactor)
+                if not np.isfinite(jacobian) or (indicator != 0.0 and jacobian <= 0.0):
+                    invalid_count += 1
+                    continue
 
-    return weight_sum, spatial_sum, cofactor_sum, active_count, gradient_only_count
+                distance = np.float64(void_distance_field[i, j, k])
+                void_cost = _compute_void_cost(distance, quadratic_coefficient)
+
+                weight = indicator * jacobian
+
+                numerator += void_cost * weight
+                denominator += weight
+
+                indicator_gradient[0] = dx
+                indicator_gradient[1] = dy
+                indicator_gradient[2] = dz
+
+                for c in range(4):
+                    wz = z_weights[k, c]
+                    dwz = z_derivatives[k, c]
+
+                    for d in range(3):
+                        sensitivity = wz * jacobian * indicator_gradient[d] + dwz * indicator * cofactor[d, 2]
+                        sensitivity_x = wz * indicator * cofactor[d, 0]
+                        sensitivity_y = wz * indicator * cofactor[d, 1]
+
+                        row_numerator[kz + c, 0, d] += void_cost * sensitivity
+                        row_numerator[kz + c, 1, d] += void_cost * sensitivity_x
+                        row_numerator[kz + c, 2, d] += void_cost * sensitivity_y
+
+                        row_denominator[kz + c, 0, d] += sensitivity
+                        row_denominator[kz + c, 1, d] += sensitivity_x
+                        row_denominator[kz + c, 2, d] += sensitivity_y
+
+            for b in range(4):
+                wy = y_weights[j, b]
+                dwy = y_derivatives[j, b]
+
+                for c in range(cz):
+                    for d in range(3):
+                        plane_numerator[i, jy + b, c, 0, d] += (
+                            wy * row_numerator[c, 0, d] + dwy * row_numerator[c, 2, d]
+                        )
+                        plane_numerator[i, jy + b, c, 1, d] += wy * row_numerator[c, 1, d]
+
+                        plane_denominator[i, jy + b, c, 0, d] += (
+                            wy * row_denominator[c, 0, d] + dwy * row_denominator[c, 2, d]
+                        )
+                        plane_denominator[i, jy + b, c, 1, d] += wy * row_denominator[c, 1, d]
+
+    if invalid_count > 0 or denominator <= 0.0 or not np.isfinite(numerator) or not np.isfinite(denominator):
+        return np.inf, np.full((cx, cy, cz, 3), np.nan)
+
+    cost = numerator / denominator
+
+    gradient = np.zeros((cx, cy, cz, 3), dtype=np.float64)
+
+    for i in range(nx):
+        ix = x_indices[i]
+
+        for a in range(4):
+            wx = x_weights[i, a]
+            dwx = x_derivatives[i, a]
+
+            for b in range(cy):
+                for c in range(cz):
+                    for d in range(3):
+                        sensitivity = plane_numerator[i, b, c, 0, d] - cost * plane_denominator[i, b, c, 0, d]
+                        sensitivity_x = plane_numerator[i, b, c, 1, d] - cost * plane_denominator[i, b, c, 1, d]
+
+                        gradient[ix + a, b, c, d] += wx * sensitivity + dwx * sensitivity_x
+
+    gradient /= denominator
+
+    return cost, gradient
 
 
 _CORNERS = np.array(
