@@ -10,6 +10,7 @@ from numba import njit, prange
 from pyvista import PolyData
 from rich.progress import BarColumn, Progress, TextColumn
 from scipy.ndimage import binary_dilation, binary_erosion, binary_propagation
+from scipy.optimize import minimize
 
 from flowtier.common import UserError, console, timed
 
@@ -436,25 +437,23 @@ class DomainData:
         mu = 10_000.0
         beta = 1.0
 
-        with timed("Initial regularised objective"):
-            objective, gradient = self._compute_objective_and_gradient(
+        with timed("Local deformation optimisation"):
+            optimised_displacements, objective = self._optimise_displacement(
                 displacements, control_spacing, basis, cross_section_distance_field, mu, beta
             )
 
-        console.print(f"Initial objective: {objective:.8f}, gradient norm={np.linalg.norm(gradient):.8f}")
+        displacement_correction = optimised_displacements - displacements
+        correction_norms = np.linalg.norm(displacement_correction, axis=-1)
 
-        with timed("Labelled voxelisation"):
-            indices, _, _ = self._compute_interface_fields(
-                cross_section_distance_field,
-                shape=tuple(self._grid_shape),
-                origin=tuple(translation),
-                compute_distance_field=False,
-                compute_indicator=False,
+        console.print(f"Optimal objective: {objective:.8f}")
+        console.print(f"Objective reduction: {cost - objective:.8f}")
+        console.print(f"Mean displacement correction: {np.mean(correction_norms):.4f} voxels")
+        console.print(f"Maximum displacement correction: {np.max(correction_norms):.4f} voxels")
+
+        with timed("Deformed labelled voxelisation"):
+            labels = self._compute_deformed_labeled_voxelisation(
+                optimised_displacements, basis, cross_section_distance_field
             )
-
-            assert indices is not None
-
-            labels = self._compute_labeled_voxelisation(indices)
 
         return labels
 
@@ -853,9 +852,125 @@ class DomainData:
 
         return cost, gradient
 
+    def _optimise_displacement(
+        self,
+        displacements: np.ndarray,
+        control_spacing: np.ndarray,
+        basis: tuple,
+        cross_section_distance_field: np.ndarray,
+        mu: float,
+        beta: float = 1.0,
+        max_iterations: int = 100,
+    ) -> tuple[np.ndarray, float]:
+        """Minimise the regularised registration objective using L-BFGS-B."""
+        control_shape = displacements.shape
+
+        best_displacements = displacements.copy()
+        best_cost = np.inf
+
+        current_parameters = None
+        current_cost = np.inf
+        current_gradient = None
+
+        evaluations = 0
+        iterations = 0
+
+        def objective(parameters: np.ndarray) -> tuple[float, np.ndarray]:
+            nonlocal best_displacements, best_cost
+            nonlocal current_parameters, current_cost, current_gradient
+            nonlocal evaluations
+
+            coefficients = parameters.reshape(control_shape)
+
+            cost, gradient = self._compute_objective_and_gradient(
+                coefficients, control_spacing, basis, cross_section_distance_field, mu, beta
+            )
+
+            evaluations += 1
+
+            current_parameters = parameters.copy()
+            current_cost = cost
+            current_gradient = gradient.ravel()
+
+            if np.isfinite(cost) and np.all(np.isfinite(gradient)) and cost < best_cost:
+                best_displacements = coefficients.copy()
+                best_cost = cost
+
+            return cost, current_gradient
+
+        def callback(parameters: np.ndarray) -> None:
+            nonlocal iterations
+
+            iterations += 1
+
+            if current_parameters is None or not np.array_equal(parameters, current_parameters):
+                cost, gradient = objective(parameters)
+            else:
+                cost = current_cost
+                gradient = current_gradient
+
+            assert gradient is not None
+
+            coefficients = parameters.reshape(control_shape)
+
+            elastic_energy, _ = self._compute_neo_hookean_energy_and_gradient(coefficients, control_spacing, beta)
+
+            registration_cost = cost - mu * elastic_energy
+
+            console.print(
+                f"Iteration {iterations}: J={cost:.8f}, J_V={registration_cost:.8f}, muR={mu * elastic_energy:.8f}, |g|={np.linalg.norm(gradient):.8f}"
+            )
+
+        result = minimize(
+            objective,
+            displacements.ravel(),
+            method="L-BFGS-B",
+            jac=True,
+            callback=callback,
+            options={"maxiter": max_iterations, "maxcor": 10, "ftol": 1e-9, "gtol": 1e-6, "maxls": 20},
+        )
+
+        if result.success:
+            console.print("Local deformation optimisation converged.")
+        else:
+            console.print(f"[bold yellow]⚠ Warning:[/bold yellow] {result.message}")
+
+        console.print(f"Iterations: {result.nit}, objective evaluations: {evaluations}")
+
+        return best_displacements, best_cost
+
     def _compute_labeled_voxelisation(self, nearest_sweep_indices: np.ndarray) -> np.ndarray:
         labels = nearest_sweep_indices.astype(np.uint32) + 1
         labels[self._void_distance_field <= 0] = 0
+
+        return labels
+
+    def _compute_deformed_labeled_voxelisation(
+        self, displacements: np.ndarray, basis: tuple, cross_section_distance_field: np.ndarray
+    ) -> np.ndarray:
+        """Generate the labelled voxelisation using the backward deformation field."""
+        x_basis, y_basis, z_basis = basis
+
+        x_indices, x_weights, _ = x_basis
+        y_indices, y_weights, _ = y_basis
+        z_indices, z_weights, _ = z_basis
+
+        coefficients = displacements[x_indices[:, None] + np.arange(4)]
+        x_values = np.einsum("xa,xajkd->xjkd", x_weights, coefficients)
+
+        labels = np.empty(tuple(self._grid_shape), dtype=np.uint32)
+
+        _compute_deformed_labeled_voxelisation_kernel(
+            x_values,
+            y_indices,
+            y_weights,
+            z_indices,
+            z_weights,
+            self._affine_projection_coefficients,
+            cross_section_distance_field,
+            self._void_distance_field,
+            labels,
+        )
 
         return labels
 
@@ -1651,6 +1766,104 @@ def _compute_registration_cost_and_gradient_kernel(
     gradient /= denominator
 
     return cost, gradient
+
+
+@njit(parallel=True, cache=True)
+def _compute_deformed_labeled_voxelisation_kernel(
+    x_values: np.ndarray,
+    y_indices: np.ndarray,
+    y_weights: np.ndarray,
+    z_indices: np.ndarray,
+    z_weights: np.ndarray,
+    coefficients: np.ndarray,
+    cross_section_distance_field: np.ndarray,
+    void_distance_field: np.ndarray,
+    labels: np.ndarray,
+) -> None:
+    nx, ny, nz = void_distance_field.shape
+    cz = x_values.shape[2]
+
+    n_lines = coefficients.shape[0]
+    n_closest = min(4, n_lines)
+
+    for i in prange(nx):
+        values = np.empty((cz, 3))
+        displacement = np.empty(3)
+
+        best_distances = np.empty(n_closest)
+        best_indices = np.empty(n_closest, dtype=np.int32)
+
+        for j in range(ny):
+            jy = y_indices[j]
+
+            for c in range(cz):
+                for d in range(3):
+                    value = 0.0
+
+                    for b in range(4):
+                        value += y_weights[j, b] * x_values[i, jy + b, c, d]
+
+                    values[c, d] = value
+
+            for k in range(nz):
+                if void_distance_field[i, j, k] <= 0.0:
+                    labels[i, j, k] = 0
+                    continue
+
+                kz = z_indices[k]
+
+                for d in range(3):
+                    value = 0.0
+
+                    for c in range(4):
+                        value += z_weights[k, c] * values[kz + c, d]
+
+                    displacement[d] = value
+
+                x = i + displacement[0]
+                y = j + displacement[1]
+                z = k + displacement[2]
+
+                best_distances.fill(np.inf)
+                best_indices.fill(-1)
+
+                for line in range(n_lines):
+                    a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
+
+                    u = a0 + ax * x + ay * y + az * z
+                    v = b0 + bx * x + by * y + bz * z
+
+                    distance_squared = u * u + v * v
+
+                    if distance_squared < best_distances[-1]:
+                        pos = n_closest - 1
+
+                        while pos > 0 and distance_squared < best_distances[pos - 1]:
+                            best_distances[pos] = best_distances[pos - 1]
+                            best_indices[pos] = best_indices[pos - 1]
+                            pos -= 1
+
+                        best_distances[pos] = distance_squared
+                        best_indices[pos] = line
+
+                minimum = np.inf
+                nearest_index = best_indices[0]
+
+                for c in range(n_closest):
+                    line = best_indices[c]
+
+                    a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
+
+                    u = a0 + ax * x + ay * y + az * z
+                    v = b0 + bx * x + by * y + bz * z
+
+                    distance = _bilinear_interpolate(cross_section_distance_field, u, v)
+
+                    if distance < minimum:
+                        minimum = distance
+                        nearest_index = line
+
+                labels[i, j, k] = nearest_index + 1
 
 
 _CORNERS = np.array(
