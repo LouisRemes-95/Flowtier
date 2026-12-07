@@ -491,7 +491,7 @@ class DomainData:
         indicator_output: np.ndarray | None = None,
     ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         n_voxels = int(np.prod(shape))
-        sigma = sigma_mm / self._precision
+        sigma = max(1.0, sigma_mm / self._precision)
 
         closest = self._get_nearest_centerline_indices_in_region(shape, origin)
 
