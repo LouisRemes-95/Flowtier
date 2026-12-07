@@ -442,7 +442,7 @@ class DomainData:
         displacements, control_spacing = self._build_displacement_control_grid(target_spacing=self._control_spacing)
         basis = self._precompute_bspline_basis(self._grid_shape, displacements.shape[:3], control_spacing)
 
-        mu = 100.0
+        mu = 0.1
         beta = 1.0
 
         with timed("Local deformation optimisation"):
@@ -453,10 +453,10 @@ class DomainData:
         displacement_correction = optimised_displacements - displacements
         correction_norms = np.linalg.norm(displacement_correction, axis=-1)
 
-        console.print(f"Optimal objective: {objective:.8f}")
-        console.print(f"Objective reduction: {cost - objective:.8f}")
-        console.print(f"Mean displacement correction: {np.mean(correction_norms):.4f} voxels")
-        console.print(f"Maximum displacement correction: {np.max(correction_norms):.4f} voxels")
+        console.print(f"Optimal objective: {objective:.8f} mm")
+        console.print(f"Objective reduction: {cost - objective:.8f} mm")
+        console.print(f"Mean displacement correction: {self._precision * np.mean(correction_norms):.6f} mm")
+        console.print(f"Maximum displacement correction: {self._precision * np.max(correction_norms):.6f} mm")
 
         with timed("Deformed labelled voxelisation"):
             labels = self._compute_deformed_labeled_voxelisation(
@@ -470,7 +470,7 @@ class DomainData:
         cross_section_distance_field: np.ndarray,
         shape: tuple[int, int, int],
         origin: tuple[int, int, int] = (0, 0, 0),
-        sigma: float = 1.0,
+        sigma_mm: float = 0.001,
         chunk_size: int = 1_000_000,
         compute_indices: bool = True,
         compute_distance_field: bool = True,
@@ -478,6 +478,7 @@ class DomainData:
         indicator_output: np.ndarray | None = None,
     ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         n_voxels = int(np.prod(shape))
+        sigma = sigma_mm / self._precision
 
         closest = self._get_nearest_centerline_indices_in_region(shape, origin)
 
@@ -560,13 +561,15 @@ class DomainData:
     def _compute_translation_cost(
         self, translation: np.ndarray, interface_indicator: np.ndarray, interface_origin: np.ndarray
     ) -> float:
-        """Evaluate the cost of an integer backward translation in voxel units."""
+        """Evaluate the physical distance cost of an integer backward translation."""
         offset = translation - interface_origin
 
         if np.any(offset < 0) or np.any(offset + self._grid_shape > np.asarray(interface_indicator.shape)):
             raise ValueError("Insufficient interface indicator padding.")
 
-        return _compute_translation_cost_kernel(interface_indicator, self._void_distance_field, offset)
+        return self._precision * _compute_translation_cost_kernel(
+            interface_indicator, self._void_distance_field, offset
+        )
 
     def _compute_translation_sensitivities(
         self, translation: np.ndarray, interface_indicator: np.ndarray, interface_origin: np.ndarray, step: int = 1
@@ -582,7 +585,9 @@ class DomainData:
         ):
             raise ValueError("Insufficient interface indicator padding.")
 
-        return _compute_translation_sensitivities_kernel(interface_indicator, self._void_distance_field, offset, step)
+        return self._precision * _compute_translation_sensitivities_kernel(
+            interface_indicator, self._void_distance_field, offset, step
+        )
 
     def _optimise_translation(
         self, cross_section_distance_field: np.ndarray, max_iterations: int = 100
@@ -674,8 +679,8 @@ class DomainData:
             cost = best_cost
 
         console.print(
-            f"[bold yellow]⚠ Warning:[/bold yellow] Translation optimisation reached the maximum number of iterations"
-            f"({max_iterations}) without confirmed convergence."
+            f"[bold yellow]⚠ Warning:[/bold yellow] Translation optimisation reached the maximum number "
+            f"of iterations ({max_iterations}) without confirmed convergence."
         )
 
         return translation, cost
@@ -804,7 +809,7 @@ class DomainData:
     def _compute_registration_cost_and_gradient(
         self, displacements: np.ndarray, basis: tuple, cross_section_distance_field: np.ndarray
     ) -> tuple[float, np.ndarray, bool]:
-        """Evaluate the backward registration cost and its analytical coefficient gradient."""
+        """Evaluate the registration cost in mm and its gradient with respect to voxel coefficients."""
         self._ensure_displacement_region(displacements, cross_section_distance_field)
 
         assert self._interface_indicator is not None
@@ -813,7 +818,7 @@ class DomainData:
 
         x_values, x_gradients = self._compute_bspline_x_contractions(displacements, *x_basis)
 
-        return _compute_registration_cost_and_gradient_kernel(
+        cost, gradient, missed_inversion = _compute_registration_cost_and_gradient_kernel(
             x_values,
             x_gradients,
             *x_basis,
@@ -824,6 +829,8 @@ class DomainData:
             self._interface_origin,
             self._void_distance_field,
         )
+
+        return self._precision * cost, self._precision * gradient, missed_inversion
 
     def _compute_objective_and_gradient(
         self,
@@ -873,13 +880,12 @@ class DomainData:
 
         quadrature_order = 1
         maximum_quadrature_order = 5
-        final_stage_reserve = min(10, max_iterations)
         max_history = 10
-        max_increment = 10.0
+        initial_increment = 0.01 / self._precision
         max_line_search_iterations = 20
         relative_tolerance_patience = 3
 
-        gradient_tolerance = 1e-6
+        gradient_tolerance = 1e-6 * self._precision
         curvature_tolerance = 1e-10
         armijo_coefficient = 1e-4
         reduction_factor = 0.5
@@ -921,8 +927,8 @@ class DomainData:
 
             if not is_admissible(new_cost, new_gradient):
                 console.print(
-                    "[bold yellow]⚠ Warning:[/bold yellow] Previous deformation inadmissible"
-                    "at higher quadrature order; rolling back."
+                    "[bold yellow]⚠ Warning:[/bold yellow] Previous deformation inadmissible at higher "
+                    "quadrature order; rolling back."
                 )
 
                 for rollback in range(1, max_line_search_iterations + 1):
@@ -957,15 +963,7 @@ class DomainData:
             gradient_norm = np.linalg.norm(gradient, ord=np.inf)
             converged = gradient_norm <= gradient_tolerance or small_reductions >= relative_tolerance_patience
 
-            if quadrature_order < maximum_quadrature_order and iterations >= max_iterations - final_stage_reserve:
-                parameters, cost, gradient, weighted_elastic_energy = refine_quadrature(maximum_quadrature_order)
-                continue
-
             if converged:
-                if quadrature_order < maximum_quadrature_order:
-                    parameters, cost, gradient, weighted_elastic_energy = refine_quadrature(quadrature_order + 1)
-                    continue
-
                 if gradient_norm <= gradient_tolerance:
                     console.print("Local deformation optimisation converged (gradient tolerance).")
                 else:
@@ -1002,17 +1000,20 @@ class DomainData:
                 if not np.isfinite(direction_norm) or direction_norm <= 0.0:
                     break
 
-                if not history or direction_norm > max_increment:
-                    direction *= max_increment / direction_norm
+                if not history:
+                    direction *= initial_increment / direction_norm
 
                 directional_derivative = np.dot(gradient, direction)
                 step = 1.0
 
                 for _ in range(max_line_search_iterations):
                     candidate = parameters + step * direction
-                    candidate_cost, candidate_gradient, candidate_weighted_elastic_energy, missed_inversion = objective(
-                        candidate
-                    )
+                    (
+                        candidate_cost,
+                        candidate_gradient,
+                        candidate_weighted_elastic_energy,
+                        missed_inversion,
+                    ) = objective(candidate)
 
                     if missed_inversion and quadrature_order < maximum_quadrature_order:
                         refine = True
@@ -1044,16 +1045,12 @@ class DomainData:
                 continue
 
             if not accepted:
-                if quadrature_order < maximum_quadrature_order:
-                    console.print("No admissible descent step at current quadrature order; increasing order.")
-                    parameters, cost, gradient, weighted_elastic_energy = refine_quadrature(quadrature_order + 1)
-                    continue
-
                 console.print("[bold yellow]⚠ Warning:[/bold yellow] No admissible descent step found.")
                 break
 
             s = candidate - parameters
             y = candidate_gradient - gradient
+
             curvature = np.dot(s, y)
             curvature_threshold = curvature_tolerance * np.linalg.norm(s) * np.linalg.norm(y)
 
@@ -1077,7 +1074,8 @@ class DomainData:
             console.print(
                 f"Iteration {iterations}: q={quadrature_order}, J={cost:.8f}, J_V={registration_cost:.8f}, "
                 f"muR={weighted_elastic_energy:.8f}, |g|={np.linalg.norm(gradient):.8f}, "
-                f"|dU|_inf={np.linalg.norm(s, ord=np.inf):.4f}, step={step:.6f}, reduction={relative_reduction:.5%}"
+                f"|dU|_inf={np.linalg.norm(s, ord=np.inf):.4f}, step={step:.6f}, "
+                f"reduction={relative_reduction:.5%}"
             )
 
         console.print(
