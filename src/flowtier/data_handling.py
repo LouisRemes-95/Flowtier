@@ -1,6 +1,8 @@
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from time import perf_counter
 
 import edt
 import igl
@@ -359,6 +361,14 @@ class DomainData:
 
         indices = np.empty((*shape, n_closest), dtype=dtype) if output is None else output
 
+        if not show_progress:
+            chunk_size = max(chunk_size, 8_000_000)
+            for start in range(0, n_voxels, chunk_size):
+                _find_closest_center_lines_kernel(
+                    start, min(start + chunk_size, n_voxels), coefficients, indices, *origin
+                )
+            return indices
+
         with Progress(
             TextColumn("{task.description}"),
             BarColumn(complete_style="blue", finished_style="blue"),
@@ -380,6 +390,9 @@ class DomainData:
     def _ensure_nearest_centerline_indices_region(
         self, shape: tuple[int, int, int], origin: tuple[int, int, int], adaptive: bool = True
     ) -> None:
+        if _covers_voxel_region(self._nearest_centerline_indices, self._centerline_origin, shape, origin):
+            return
+
         if adaptive:
             shape, origin = _adaptive_voxel_region(
                 self._nearest_centerline_indices, self._centerline_origin, shape, origin, self._grid_shape
@@ -514,8 +527,20 @@ class DomainData:
         cross_section_distance_field: np.ndarray,
         shape: tuple[int, int, int],
         origin: tuple[int, int, int],
+        deformation: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
-        shape, origin = _adaptive_voxel_region(interface_indicator, interface_origin, shape, origin, self._grid_shape)
+        if _covers_voxel_region(interface_indicator, interface_origin, shape, origin):
+            return interface_indicator, interface_origin
+
+        shape, origin = _adaptive_voxel_region(
+            interface_indicator,
+            interface_origin,
+            shape,
+            origin,
+            self._grid_shape,
+            minimum_fraction=0.05 if deformation else 0.01,
+            padding_factor=1.0 if deformation else 0.5,
+        )
 
         self._ensure_nearest_centerline_indices_region(shape, origin, adaptive=False)
 
@@ -527,6 +552,7 @@ class DomainData:
                 compute_indices=False,
                 compute_distance_field=False,
                 indicator_output=output,
+                chunk_size=8_000_000,
             )
 
         return _extend_voxel_region(
@@ -706,67 +732,88 @@ class DomainData:
         displacements: np.ndarray, control_spacing: np.ndarray, beta: float, quadrature_order: int = 5
     ) -> tuple[float, np.ndarray]:
         """Evaluate the domain-averaged elastic energy and its coefficient gradient."""
-        n_cells = np.asarray(displacements.shape[:3]) - 3
-        gauss_coordinates, gauss_weights = np.polynomial.legendre.leggauss(quadrature_order)
-        gauss_coordinates = 0.5 * (gauss_coordinates + 1.0)
-        gauss_weights *= 0.5
+        n_cells = tuple(n - 3 for n in displacements.shape[:3])
+        basis, weights = _gaussian_bspline_dependencies(n_cells, tuple(control_spacing), quadrature_order)
+        coefficients = displacements - displacements[0, 0, 0]
 
-        cells = np.indices(tuple(n_cells)).reshape(3, -1).T
-        quadrature_indices = np.indices((quadrature_order,) * 3).reshape(3, -1).T
-        local_points = gauss_coordinates[quadrature_indices]
-        integration_weights = np.prod(gauss_weights[quadrature_indices], axis=1)
-        gauss_points = (cells[:, None, :] + local_points[None, :, :]) * control_spacing
+        x_values = _contract_axis(coefficients, basis[0][0], 0)
+        x_derivatives = _contract_axis(coefficients, basis[0][1], 0)
+        xy_values = _contract_axis(x_values, basis[1][0], 1)
 
-        F = np.array(
-            [
-                _compute_deformation_gradient(displacements, control_spacing, x, y, z)
-                for x, y, z in gauss_points.reshape(-1, 3)
-            ]
-        ).reshape(len(cells), len(local_points), 3, 3)
-        jacobian = np.linalg.det(F)
+        F = np.empty((*weights.shape, 3, 3), dtype=np.float64)
+        F[..., :, 0] = _contract_axis(_contract_axis(x_derivatives, basis[1][0], 1), basis[2][0], 2)
+        F[..., :, 1] = _contract_axis(_contract_axis(x_values, basis[1][1], 1), basis[2][0], 2)
+        F[..., :, 2] = _contract_axis(xy_values, basis[2][1], 2)
+        F[..., 0, 0] += 1.0
+        F[..., 1, 1] += 1.0
+        F[..., 2, 2] += 1.0
+
+        C = np.empty_like(F)
+        C[..., 0, :] = np.cross(F[..., 1, :], F[..., 2, :])
+        C[..., 1, :] = np.cross(F[..., 2, :], F[..., 0, :])
+        C[..., 2, :] = np.cross(F[..., 0, :], F[..., 1, :])
+        jacobian = np.sum(F[..., 0, :] * C[..., 0, :], axis=-1)
 
         if np.any(~np.isfinite(jacobian)) or np.any(jacobian <= 0.0):
             return np.inf, np.full_like(displacements, np.nan)
 
         log_jacobian = np.log(jacobian)
         energy = 0.5 * (np.sum(F * F, axis=(-2, -1)) - 3.0) - log_jacobian + 0.5 * beta * log_jacobian**2
-        P = F + (beta * log_jacobian - 1.0)[..., None, None] * np.linalg.inv(F).swapaxes(-1, -2)
+        P = F + ((beta * log_jacobian - 1.0) / jacobian)[..., None, None] * C
+        P *= weights[..., None, None]
 
-        basis = np.array([_cubic_bspline_basis(t) for t in gauss_coordinates])
-        offsets = np.indices((4, 4, 4)).reshape(3, -1).T
-        weights = basis[quadrature_indices[:, None, :], 0, offsets[None, :, :]]
-        derivatives = basis[quadrature_indices[:, None, :], 1, offsets[None, :, :]] / control_spacing
-        shape_function_gradients = np.empty_like(weights)
-        shape_function_gradients[..., 0] = derivatives[..., 0] * weights[..., 1] * weights[..., 2]
-        shape_function_gradients[..., 1] = weights[..., 0] * derivatives[..., 1] * weights[..., 2]
-        shape_function_gradients[..., 2] = weights[..., 0] * weights[..., 1] * derivatives[..., 2]
-
-        contributions = np.einsum("eqij,qaj,q->eai", P, shape_function_gradients, integration_weights, optimize=True)
-        node_indices = cells[:, None, :] + offsets[None, :, :]
         gradient = np.zeros_like(displacements)
-        np.add.at(gradient, tuple(node_indices.reshape(-1, 3).T), contributions.reshape(-1, 3))
-        gradient /= len(cells)
+        for direction in range(3):
+            contribution = P[..., :, direction]
+            for axis in (2, 1, 0):
+                contribution = _contract_axis(contribution, basis[axis][int(axis == direction)].T, axis)
+            gradient += contribution
 
-        return float(np.mean(energy @ integration_weights)), gradient
+        return float(np.sum(energy * weights)), gradient
 
     @staticmethod
     def _displacement_indicator_region(
-        displacements: np.ndarray, grid_shape: np.ndarray
+        displacements: np.ndarray, grid_shape: np.ndarray, basis: tuple | None = None
     ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-        """Bound every mapped voxel and its interpolation stencil conservatively."""
+        """Bound mapped voxel coordinates using separable B-spline contractions."""
         if not np.all(np.isfinite(displacements)):
             raise ValueError("Displacement coefficients must be finite.")
 
-        lower = np.floor(displacements.min(axis=(0, 1, 2))).astype(np.int64) - 1
-        upper = np.ceil(grid_shape - 1 + displacements.max(axis=(0, 1, 2))).astype(np.int64) + 2
+        if basis is None:
+            n_cells = np.asarray(displacements.shape[:3]) - 3
+            control_spacing = (grid_shape - 1) / n_cells
+            basis = DomainData._precompute_bspline_basis(grid_shape, displacements.shape[:3], control_spacing)
+
+        lower = np.empty(3, dtype=np.int64)
+        upper = np.empty(3, dtype=np.int64)
+
+        for axis in range(3):
+            coordinates = np.arange(grid_shape[axis], dtype=np.float64)
+            indices, weights, _ = basis[axis]
+
+            coefficients = np.moveaxis(displacements[..., axis], axis, 0)
+            coefficients = coefficients[indices[:, None] + np.arange(4)]
+
+            mapped_coordinates = coordinates[:, None, None] + np.einsum("ia,iajk->ijk", weights, coefficients)
+
+            lower[axis] = int(np.floor(mapped_coordinates.min())) - 1
+            upper[axis] = int(np.ceil(mapped_coordinates.max())) + 2
+
         return tuple(upper - lower), tuple(lower)
 
-    def _ensure_displacement_region(self, displacements: np.ndarray, cross_section_distance_field: np.ndarray) -> None:
+    def _ensure_displacement_region(
+        self, displacements: np.ndarray, cross_section_distance_field: np.ndarray, basis: tuple
+    ) -> None:
         """Extend the cached indicator to cover all mapped voxel coordinates."""
         assert self._interface_indicator is not None
-        shape, origin = self._displacement_indicator_region(displacements, self._grid_shape)
+        shape, origin = self._displacement_indicator_region(displacements, self._grid_shape, basis)
         self._interface_indicator, self._interface_origin = self._ensure_interface_indicator_region(
-            self._interface_indicator, self._interface_origin, cross_section_distance_field, shape, origin
+            self._interface_indicator,
+            self._interface_origin,
+            cross_section_distance_field,
+            shape,
+            origin,
+            deformation=True,
         )
 
     @staticmethod
@@ -807,16 +854,29 @@ class DomainData:
         return values, gradients
 
     def _compute_registration_cost_and_gradient(
-        self, displacements: np.ndarray, basis: tuple, cross_section_distance_field: np.ndarray
+        self,
+        displacements: np.ndarray,
+        basis: tuple,
+        cross_section_distance_field: np.ndarray,
     ) -> tuple[float, np.ndarray, bool]:
-        """Evaluate the registration cost in mm and its gradient with respect to voxel coefficients."""
-        self._ensure_displacement_region(displacements, cross_section_distance_field)
+        """Evaluate the registration cost in mm and its analytical gradient."""
+        start = perf_counter()
+
+        self._ensure_displacement_region(displacements, cross_section_distance_field, basis)
+
+        region_time = perf_counter() - start
 
         assert self._interface_indicator is not None
 
         x_basis, y_basis, z_basis = basis
 
+        start = perf_counter()
+
         x_values, x_gradients = self._compute_bspline_x_contractions(displacements, *x_basis)
+
+        contraction_time = perf_counter() - start
+
+        start = perf_counter()
 
         cost, gradient, missed_inversion = _compute_registration_cost_and_gradient_kernel(
             x_values,
@@ -830,6 +890,19 @@ class DomainData:
             self._void_distance_field,
         )
 
+        kernel_time = perf_counter() - start
+
+        console.print(
+            f"Registration timing: region={region_time:.3f}s, "
+            f"contraction={contraction_time:.3f}s, kernel={kernel_time:.3f}s"
+        )
+
+        console.print(
+            f"Cache: shape={self._interface_indicator.shape}, "
+            f"indicator={self._interface_indicator.nbytes / 1024**3:.3f} GiB, "
+            f"centerlines={self._nearest_centerline_indices.nbytes / 1024**3:.3f} GiB"
+        )
+
         return self._precision * cost, self._precision * gradient, missed_inversion
 
     def _compute_objective_and_gradient(
@@ -840,24 +913,38 @@ class DomainData:
         cross_section_distance_field: np.ndarray,
         mu: float,
         beta: float = 1.0,
-        quadrature_order: int = 5,
+        quadrature_order: int = 3,
     ) -> tuple[float, np.ndarray, float, bool]:
-        """Evaluate the objective, gradient, weighted elastic energy and missed inversion flag."""
+        """Evaluate the regularised registration objective and its analytical gradient."""
+        start = perf_counter()
+
         elastic_energy, elastic_gradient = self._compute_neo_hookean_energy_and_gradient(
             displacements, control_spacing, beta, quadrature_order
         )
 
-        if not np.isfinite(elastic_energy) or not np.all(np.isfinite(elastic_gradient)):
+        elastic_time = perf_counter() - start
+
+        if not np.isfinite(elastic_energy):
+            console.print(f"Timing: q={quadrature_order}, elastic={elastic_time:.3f}s, invalid elastic energy")
             return np.inf, np.full_like(displacements, np.nan), np.inf, False
+
+        start = perf_counter()
 
         registration_cost, registration_gradient, missed_inversion = self._compute_registration_cost_and_gradient(
             displacements, basis, cross_section_distance_field
         )
 
-        if not np.isfinite(registration_cost) or not np.all(np.isfinite(registration_gradient)):
-            return np.inf, np.full_like(displacements, np.nan), np.inf, missed_inversion
+        registration_time = perf_counter() - start
+
+        console.print(
+            f"Timing: q={quadrature_order}, elastic={elastic_time:.3f}s, registration={registration_time:.3f}s"
+        )
+
+        if not np.isfinite(registration_cost):
+            return np.inf, np.full_like(displacements, np.nan), mu * elastic_energy, missed_inversion
 
         weighted_elastic_energy = mu * elastic_energy
+
         cost = registration_cost + weighted_elastic_energy
         gradient = registration_gradient + mu * elastic_gradient
 
@@ -1273,12 +1360,52 @@ class DomainData:
         return PolyData(vertices, faces.ravel())
 
 
+@lru_cache(maxsize=8)
+def _gaussian_bspline_dependencies(n_cells: tuple, control_spacing: tuple, order: int) -> tuple:
+    """Build tensor-product quadrature operators and normalized integration weights."""
+    coordinates, weights = np.polynomial.legendre.leggauss(order)
+    coordinates = 0.5 * (coordinates + 1.0)
+    weights *= 0.5
+    local_basis = np.array([_cubic_bspline_basis(t) for t in coordinates])
+
+    axes = []
+    axis_weights = []
+    for count, spacing in zip(n_cells, control_spacing, strict=True):
+        indices = np.repeat(np.arange(count), order)[:, None] + np.arange(4)
+        rows = np.arange(count * order)[:, None]
+        values = np.zeros((count * order, count + 3))
+        derivatives = np.zeros_like(values)
+        values[rows, indices] = np.tile(local_basis[:, 0], (count, 1))
+        derivatives[rows, indices] = np.tile(local_basis[:, 1], (count, 1)) / spacing
+        axes.append((values, derivatives))
+        axis_weights.append(np.tile(weights / count, count))
+
+    wx, wy, wz = axis_weights
+    return tuple(axes), wx[:, None, None] * wy[None, :, None] * wz[None, None, :]
+
+
+def _contract_axis(values: np.ndarray, operator: np.ndarray, axis: int) -> np.ndarray:
+    """Apply a one-dimensional spline operator or its transpose."""
+    moved = np.moveaxis(values, axis, 0)
+    result = operator @ moved.reshape(moved.shape[0], -1)
+    return np.moveaxis(result.reshape(operator.shape[0], *moved.shape[1:]), 0, axis)
+
+
+def _covers_voxel_region(
+    array: np.ndarray, array_origin: np.ndarray, shape: tuple[int, int, int], origin: tuple[int, int, int]
+) -> bool:
+    offset = np.asarray(origin) - array_origin
+    return bool(np.all(offset >= 0) and np.all(offset + shape <= array.shape[:3]))
+
+
 def _adaptive_voxel_region(
     array: np.ndarray,
     array_origin: np.ndarray,
     shape: tuple[int, int, int],
     origin: tuple[int, int, int],
     grid_shape: np.ndarray,
+    minimum_fraction: float = 0.01,
+    padding_factor: float = 0.5,
 ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     """Grow only the requested sides using domain size and existing padding."""
 
@@ -1289,18 +1416,18 @@ def _adaptive_voxel_region(
 
     lower_growth = np.maximum(old_lower - requested_lower, 0)
     upper_growth = np.maximum(requested_upper - old_upper, 0)
-    minimum_growth = np.ceil(0.01 * grid_shape).astype(int)
+    minimum_growth = np.ceil(minimum_fraction * grid_shape).astype(int)
     lower_padding = np.maximum(-old_lower, 0)
     upper_padding = np.maximum(old_upper - grid_shape, 0)
 
     lower_growth = np.where(
         lower_growth > 0,
-        np.maximum(lower_growth, np.maximum(minimum_growth, np.ceil(0.5 * lower_padding).astype(int))),
+        np.maximum(lower_growth, np.maximum(minimum_growth, np.ceil(padding_factor * lower_padding).astype(int))),
         0,
     )
     upper_growth = np.where(
         upper_growth > 0,
-        np.maximum(upper_growth, np.maximum(minimum_growth, np.ceil(0.5 * upper_padding).astype(int))),
+        np.maximum(upper_growth, np.maximum(minimum_growth, np.ceil(padding_factor * upper_padding).astype(int))),
         0,
     )
 
@@ -1369,47 +1496,51 @@ def _extend_voxel_region(
     return new_array, new_lower
 
 
+@njit(inline="always")
+def _closest_centerlines(
+    coefficients: np.ndarray, x: float, y: float, z: float, best_distances: np.ndarray, best_indices: np.ndarray
+) -> None:
+    best_distances.fill(np.inf)
+    best_indices.fill(-1)
+    n_closest = len(best_indices)
+
+    for line in range(coefficients.shape[0]):
+        a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
+        u = a0 + ax * x + ay * y + az * z
+        v = b0 + bx * x + by * y + bz * z
+        distance_squared = u * u + v * v
+
+        if distance_squared < best_distances[-1]:
+            pos = n_closest - 1
+            while pos > 0 and distance_squared < best_distances[pos - 1]:
+                best_distances[pos] = best_distances[pos - 1]
+                best_indices[pos] = best_indices[pos - 1]
+                pos -= 1
+            best_distances[pos] = distance_squared
+            best_indices[pos] = line
+
+
 @njit(parallel=True, cache=True)
 def _find_closest_center_lines_kernel(
     start: int, stop: int, coefficients: np.ndarray, output: np.ndarray, origin_x: int, origin_y: int, origin_z: int
 ) -> None:
-    n_lines = coefficients.shape[0]
     _, ny, nz, n_closest = output.shape
+    first_row = start // nz
+    last_row = (stop + nz - 1) // nz
 
-    for p in prange(start, stop):
-        index = np.int64(p)
+    for row in prange(first_row, last_row):
+        row_index = np.int64(row)
+        i = row_index // ny
+        j = row_index % ny
+        first_k = max(0, start - row_index * nz)
+        last_k = min(nz, stop - row_index * nz)
+        best_distances = np.empty(n_closest)
+        best_indices = np.empty(n_closest, dtype=np.int32)
 
-        i = index // (ny * nz)
-        j = (index // nz) % ny
-        k = index % nz
-
-        x = i + origin_x
-        y = j + origin_y
-        z = k + origin_z
-
-        best_distances = np.full(n_closest, np.inf)
-        best_indices = np.full(n_closest, -1, dtype=np.int32)
-
-        for line in range(n_lines):
-            a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
-
-            u = a0 + ax * x + ay * y + az * z
-            v = b0 + bx * x + by * y + bz * z
-
-            distance_squared = u * u + v * v
-
-            if distance_squared < best_distances[-1]:
-                pos = n_closest - 1
-
-                while pos > 0 and distance_squared < best_distances[pos - 1]:
-                    best_distances[pos] = best_distances[pos - 1]
-                    best_indices[pos] = best_indices[pos - 1]
-                    pos -= 1
-
-                best_distances[pos] = distance_squared
-                best_indices[pos] = line
-
-        output[i, j, k] = best_indices
+        for k in range(first_k, last_k):
+            _closest_centerlines(coefficients, i + origin_x, j + origin_y, k + origin_z, best_distances, best_indices)
+            for c in range(n_closest):
+                output[i, j, k, c] = best_indices[c]
 
 
 @njit(inline="always")
@@ -1998,27 +2129,7 @@ def _compute_deformed_labeled_voxelisation_kernel(
                 y = j + displacement[1]
                 z = k + displacement[2]
 
-                best_distances.fill(np.inf)
-                best_indices.fill(-1)
-
-                for line in range(n_lines):
-                    a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
-
-                    u = a0 + ax * x + ay * y + az * z
-                    v = b0 + bx * x + by * y + bz * z
-
-                    distance_squared = u * u + v * v
-
-                    if distance_squared < best_distances[-1]:
-                        pos = n_closest - 1
-
-                        while pos > 0 and distance_squared < best_distances[pos - 1]:
-                            best_distances[pos] = best_distances[pos - 1]
-                            best_indices[pos] = best_indices[pos - 1]
-                            pos -= 1
-
-                        best_distances[pos] = distance_squared
-                        best_indices[pos] = line
+                _closest_centerlines(coefficients, x, y, z, best_distances, best_indices)
 
                 minimum = np.inf
                 nearest_index = best_indices[0]
