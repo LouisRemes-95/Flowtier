@@ -10,7 +10,6 @@ from numba import njit, prange
 from pyvista import PolyData
 from rich.progress import BarColumn, Progress, TextColumn
 from scipy.ndimage import binary_dilation, binary_erosion, binary_propagation
-from scipy.optimize import minimize
 
 from flowtier.common import UserError, console, timed
 
@@ -19,7 +18,8 @@ from flowtier.common import UserError, console, timed
 class AlgConfig:
     precision: float
     build_direction: np.ndarray
-    quadratic_coefficient: float
+    control_spacing: float = 0.05
+    optimisation_relative_tolerance: float = 1e-4
 
 
 class DomainData:
@@ -30,9 +30,16 @@ class DomainData:
             raise UserError("Precision must be finite and positive.")
         self._precision = alg_config.precision
 
-        if not np.isfinite(alg_config.quadratic_coefficient) or alg_config.quadratic_coefficient < 0:
-            raise UserError("Quadratic coefficient must be finite and non-negative.")
-        self._quadratic_coefficient = alg_config.quadratic_coefficient
+        if not np.isfinite(alg_config.control_spacing) or alg_config.control_spacing <= 0:
+            raise UserError("Control spacing must be finite and positive.")
+        self._control_spacing = alg_config.control_spacing
+
+        if (
+            not np.isfinite(alg_config.optimisation_relative_tolerance)
+            or not 0 <= alg_config.optimisation_relative_tolerance < 1
+        ):
+            raise UserError("Relative tolerance must be finite and in [0, 1).")
+        self._relative_tolerance = alg_config.optimisation_relative_tolerance
 
         self._set_build_direction(alg_config.build_direction)
         self._set_and_adjust_boundaries(surface_path)
@@ -425,13 +432,14 @@ class DomainData:
         with timed("Global translation optimisation"):
             translation, cost = self._optimise_translation(cross_section_distance_field)
 
-        if np.isfinite(cost):
-            self._translation = translation
+        if not np.isfinite(cost):
+            raise UserError("No finite global translation objective found.")
+
+        self._translation = translation
 
         console.print(f"Optimal translation: {translation}, cost={cost:.8f}")
 
-        displacements, control_spacing = self._build_displacement_control_grid()
-
+        displacements, control_spacing = self._build_displacement_control_grid(target_spacing=self._control_spacing)
         basis = self._precompute_bspline_basis(self._grid_shape, displacements.shape[:3], control_spacing)
 
         mu = 100.0
@@ -553,21 +561,17 @@ class DomainData:
         self, translation: np.ndarray, interface_indicator: np.ndarray, interface_origin: np.ndarray
     ) -> float:
         """Evaluate the cost of an integer backward translation in voxel units."""
-
         offset = translation - interface_origin
 
         if np.any(offset < 0) or np.any(offset + self._grid_shape > np.asarray(interface_indicator.shape)):
             raise ValueError("Insufficient interface indicator padding.")
 
-        return _compute_translation_cost_kernel(
-            interface_indicator, self._void_distance_field, offset, self._quadratic_coefficient
-        )
+        return _compute_translation_cost_kernel(interface_indicator, self._void_distance_field, offset)
 
     def _compute_translation_sensitivities(
         self, translation: np.ndarray, interface_indicator: np.ndarray, interface_origin: np.ndarray, step: int = 1
     ) -> np.ndarray:
         """Evaluate the six neighbouring integer translation costs."""
-
         if step <= 0:
             raise ValueError("Step must be positive.")
 
@@ -578,9 +582,7 @@ class DomainData:
         ):
             raise ValueError("Insufficient interface indicator padding.")
 
-        return _compute_translation_sensitivities_kernel(
-            interface_indicator, self._void_distance_field, offset, step, self._quadratic_coefficient
-        )
+        return _compute_translation_sensitivities_kernel(interface_indicator, self._void_distance_field, offset, step)
 
     def _optimise_translation(
         self, cross_section_distance_field: np.ndarray, max_iterations: int = 100
@@ -672,12 +674,13 @@ class DomainData:
             cost = best_cost
 
         console.print(
-            f"[bold yellow]⚠ Warning:[/bold yellow] Translation optimisation reached the maximum number of iterations ({max_iterations}) without confirmed convergence."
+            f"[bold yellow]⚠ Warning:[/bold yellow] Translation optimisation reached the maximum number of iterations"
+            f"({max_iterations}) without confirmed convergence."
         )
 
         return translation, cost
 
-    def _build_displacement_control_grid(self, target_spacing: float = 0.1) -> tuple[np.ndarray, np.ndarray]:
+    def _build_displacement_control_grid(self, target_spacing: float = 0.05) -> tuple[np.ndarray, np.ndarray]:
         """Build a uniform cubic B-spline control grid with exterior support."""
         if not np.isfinite(target_spacing) or target_spacing <= 0:
             raise ValueError("Target control grid spacing must be finite and positive.")
@@ -695,7 +698,7 @@ class DomainData:
 
     @staticmethod
     def _compute_neo_hookean_energy_and_gradient(
-        displacements: np.ndarray, control_spacing: np.ndarray, beta: float, quadrature_order: int = 3
+        displacements: np.ndarray, control_spacing: np.ndarray, beta: float, quadrature_order: int = 5
     ) -> tuple[float, np.ndarray]:
         """Evaluate the domain-averaged elastic energy and its coefficient gradient."""
         n_cells = np.asarray(displacements.shape[:3]) - 3
@@ -800,7 +803,7 @@ class DomainData:
 
     def _compute_registration_cost_and_gradient(
         self, displacements: np.ndarray, basis: tuple, cross_section_distance_field: np.ndarray
-    ) -> tuple[float, np.ndarray]:
+    ) -> tuple[float, np.ndarray, bool]:
         """Evaluate the backward registration cost and its analytical coefficient gradient."""
         self._ensure_displacement_region(displacements, cross_section_distance_field)
 
@@ -820,7 +823,6 @@ class DomainData:
             self._interface_indicator,
             self._interface_origin,
             self._void_distance_field,
-            self._quadratic_coefficient,
         )
 
     def _compute_objective_and_gradient(
@@ -831,26 +833,28 @@ class DomainData:
         cross_section_distance_field: np.ndarray,
         mu: float,
         beta: float = 1.0,
-    ) -> tuple[float, np.ndarray]:
-        """Evaluate the regularised registration objective and its analytical gradient."""
+        quadrature_order: int = 5,
+    ) -> tuple[float, np.ndarray, float, bool]:
+        """Evaluate the objective, gradient, weighted elastic energy and missed inversion flag."""
         elastic_energy, elastic_gradient = self._compute_neo_hookean_energy_and_gradient(
-            displacements, control_spacing, beta
+            displacements, control_spacing, beta, quadrature_order
         )
 
-        if not np.isfinite(elastic_energy):
-            return np.inf, np.full_like(displacements, np.nan)
+        if not np.isfinite(elastic_energy) or not np.all(np.isfinite(elastic_gradient)):
+            return np.inf, np.full_like(displacements, np.nan), np.inf, False
 
-        registration_cost, registration_gradient = self._compute_registration_cost_and_gradient(
+        registration_cost, registration_gradient, missed_inversion = self._compute_registration_cost_and_gradient(
             displacements, basis, cross_section_distance_field
         )
 
-        if not np.isfinite(registration_cost):
-            return np.inf, np.full_like(displacements, np.nan)
+        if not np.isfinite(registration_cost) or not np.all(np.isfinite(registration_gradient)):
+            return np.inf, np.full_like(displacements, np.nan), np.inf, missed_inversion
 
-        cost = registration_cost + mu * elastic_energy
+        weighted_elastic_energy = mu * elastic_energy
+        cost = registration_cost + weighted_elastic_energy
         gradient = registration_gradient + mu * elastic_gradient
 
-        return cost, gradient
+        return cost, gradient, weighted_elastic_energy, False
 
     def _optimise_displacement(
         self,
@@ -862,82 +866,253 @@ class DomainData:
         beta: float = 1.0,
         max_iterations: int = 100,
     ) -> tuple[np.ndarray, float]:
-        """Minimise the regularised registration objective using L-BFGS-B."""
+        """Minimise the regularised objective with adaptive Gaussian quadrature."""
         control_shape = displacements.shape
+        reference = displacements.ravel().copy()
+        parameters = reference.copy()
 
-        best_displacements = displacements.copy()
-        best_cost = np.inf
+        quadrature_order = 1
+        maximum_quadrature_order = 5
+        final_stage_reserve = min(10, max_iterations)
+        max_history = 10
+        max_increment = 10.0
+        max_line_search_iterations = 20
+        relative_tolerance_patience = 3
 
-        current_parameters = None
-        current_cost = np.inf
-        current_gradient = None
+        gradient_tolerance = 1e-6
+        curvature_tolerance = 1e-10
+        armijo_coefficient = 1e-4
+        reduction_factor = 0.5
 
+        history: list[tuple[np.ndarray, np.ndarray, float]] = []
         evaluations = 0
         iterations = 0
+        small_reductions = 0
 
-        def objective(parameters: np.ndarray) -> tuple[float, np.ndarray]:
-            nonlocal best_displacements, best_cost
-            nonlocal current_parameters, current_cost, current_gradient
+        def objective(parameters: np.ndarray) -> tuple[float, np.ndarray, float, bool]:
             nonlocal evaluations
 
-            coefficients = parameters.reshape(control_shape)
-
-            cost, gradient = self._compute_objective_and_gradient(
-                coefficients, control_spacing, basis, cross_section_distance_field, mu, beta
-            )
-
             evaluations += 1
-
-            current_parameters = parameters.copy()
-            current_cost = cost
-            current_gradient = gradient.ravel()
-
-            if np.isfinite(cost) and np.all(np.isfinite(gradient)) and cost < best_cost:
-                best_displacements = coefficients.copy()
-                best_cost = cost
-
-            return cost, current_gradient
-
-        def callback(parameters: np.ndarray) -> None:
-            nonlocal iterations
-
-            iterations += 1
-
-            if current_parameters is None or not np.array_equal(parameters, current_parameters):
-                cost, gradient = objective(parameters)
-            else:
-                cost = current_cost
-                gradient = current_gradient
-
-            assert gradient is not None
-
-            coefficients = parameters.reshape(control_shape)
-
-            elastic_energy, _ = self._compute_neo_hookean_energy_and_gradient(coefficients, control_spacing, beta)
-
-            registration_cost = cost - mu * elastic_energy
-
-            console.print(
-                f"Iteration {iterations}: J={cost:.8f}, J_V={registration_cost:.8f}, muR={mu * elastic_energy:.8f}, |g|={np.linalg.norm(gradient):.8f}"
+            cost, gradient, weighted_elastic_energy, missed_inversion = self._compute_objective_and_gradient(
+                parameters.reshape(control_shape),
+                control_spacing,
+                basis,
+                cross_section_distance_field,
+                mu,
+                beta,
+                quadrature_order,
             )
 
-        result = minimize(
-            objective,
-            displacements.ravel(),
-            method="L-BFGS-B",
-            jac=True,
-            callback=callback,
-            options={"maxiter": max_iterations, "maxcor": 10, "ftol": 1e-9, "gtol": 1e-6, "maxls": 20},
+            return cost, gradient.ravel(), weighted_elastic_energy, missed_inversion
+
+        def is_admissible(cost: float, gradient: np.ndarray) -> bool:
+            return bool(np.isfinite(cost) and np.all(np.isfinite(gradient)))
+
+        def refine_quadrature(new_order: int) -> tuple[np.ndarray, float, np.ndarray, float]:
+            nonlocal quadrature_order, small_reductions
+
+            quadrature_order = new_order
+            history.clear()
+            small_reductions = 0
+
+            trial = parameters.copy()
+            correction = trial - reference
+            new_cost, new_gradient, new_elastic_energy, _ = objective(trial)
+
+            if not is_admissible(new_cost, new_gradient):
+                console.print(
+                    "[bold yellow]⚠ Warning:[/bold yellow] Previous deformation inadmissible"
+                    "at higher quadrature order; rolling back."
+                )
+
+                for rollback in range(1, max_line_search_iterations + 1):
+                    fraction = reduction_factor**rollback
+                    trial = reference + fraction * correction
+                    new_cost, new_gradient, new_elastic_energy, _ = objective(trial)
+
+                    if is_admissible(new_cost, new_gradient):
+                        console.print(f"Retained deformation correction: {fraction:.2%}")
+                        break
+                else:
+                    trial = reference.copy()
+                    new_cost, new_gradient, new_elastic_energy, _ = objective(trial)
+
+                    if not is_admissible(new_cost, new_gradient):
+                        raise UserError("Invalid reference deformation at higher quadrature order.")
+
+            console.print(f"Quadrature order {quadrature_order}: J={new_cost:.8f}")
+
+            return trial, new_cost, new_gradient, new_elastic_energy
+
+        cost, gradient, weighted_elastic_energy, _ = objective(parameters)
+
+        if not is_admissible(cost, gradient):
+            raise UserError("Invalid initial deformation.")
+
+        console.print(
+            f"Quadrature order {quadrature_order}: initial objective={cost:.8f}, |g|={np.linalg.norm(gradient):.8f}"
         )
 
-        if result.success:
-            console.print("Local deformation optimisation converged.")
+        while True:
+            gradient_norm = np.linalg.norm(gradient, ord=np.inf)
+            converged = gradient_norm <= gradient_tolerance or small_reductions >= relative_tolerance_patience
+
+            if quadrature_order < maximum_quadrature_order and iterations >= max_iterations - final_stage_reserve:
+                parameters, cost, gradient, weighted_elastic_energy = refine_quadrature(maximum_quadrature_order)
+                continue
+
+            if converged:
+                if quadrature_order < maximum_quadrature_order:
+                    parameters, cost, gradient, weighted_elastic_energy = refine_quadrature(quadrature_order + 1)
+                    continue
+
+                if gradient_norm <= gradient_tolerance:
+                    console.print("Local deformation optimisation converged (gradient tolerance).")
+                else:
+                    console.print(
+                        f"Relative objective tolerance reached ({self._relative_tolerance:.5%}, "
+                        f"{relative_tolerance_patience} consecutive iterations)."
+                    )
+                break
+
+            if iterations >= max_iterations:
+                console.print(
+                    f"[bold yellow]⚠ Warning:[/bold yellow] Maximum number of iterations ({max_iterations}) reached."
+                )
+                break
+
+            accepted = False
+            refine = False
+            invalid_trials = 0
+
+            for attempt in range(2):
+                if attempt == 1:
+                    if not history:
+                        break
+                    history.clear()
+
+                direction = self._compute_lbfgs_direction(gradient, history)
+
+                if not np.all(np.isfinite(direction)) or np.dot(gradient, direction) >= 0.0:
+                    history.clear()
+                    direction = -gradient.copy()
+
+                direction_norm = np.linalg.norm(direction, ord=np.inf)
+
+                if not np.isfinite(direction_norm) or direction_norm <= 0.0:
+                    break
+
+                if not history or direction_norm > max_increment:
+                    direction *= max_increment / direction_norm
+
+                directional_derivative = np.dot(gradient, direction)
+                step = 1.0
+
+                for _ in range(max_line_search_iterations):
+                    candidate = parameters + step * direction
+                    candidate_cost, candidate_gradient, candidate_weighted_elastic_energy, missed_inversion = objective(
+                        candidate
+                    )
+
+                    if missed_inversion and quadrature_order < maximum_quadrature_order:
+                        refine = True
+                        break
+
+                    if not is_admissible(candidate_cost, candidate_gradient):
+                        invalid_trials += 1
+                        step *= reduction_factor
+                        continue
+
+                    if (
+                        candidate_cost < cost
+                        and candidate_cost <= cost + armijo_coefficient * step * directional_derivative
+                    ):
+                        accepted = True
+                        break
+
+                    step *= reduction_factor
+
+                if accepted or refine:
+                    break
+
+            if invalid_trials:
+                console.print(f"Rejected invalid trials: {invalid_trials}")
+
+            if refine:
+                console.print("Interface Jacobian violation missed by Gauss points; increasing quadrature order.")
+                parameters, cost, gradient, weighted_elastic_energy = refine_quadrature(quadrature_order + 1)
+                continue
+
+            if not accepted:
+                if quadrature_order < maximum_quadrature_order:
+                    console.print("No admissible descent step at current quadrature order; increasing order.")
+                    parameters, cost, gradient, weighted_elastic_energy = refine_quadrature(quadrature_order + 1)
+                    continue
+
+                console.print("[bold yellow]⚠ Warning:[/bold yellow] No admissible descent step found.")
+                break
+
+            s = candidate - parameters
+            y = candidate_gradient - gradient
+            curvature = np.dot(s, y)
+            curvature_threshold = curvature_tolerance * np.linalg.norm(s) * np.linalg.norm(y)
+
+            if np.isfinite(curvature) and curvature > curvature_threshold and curvature > 0.0:
+                if len(history) == max_history:
+                    history.pop(0)
+
+                history.append((s, y, 1.0 / curvature))
+
+            relative_reduction = (cost - candidate_cost) / max(abs(cost), np.finfo(np.float64).eps)
+            small_reductions = small_reductions + 1 if relative_reduction <= self._relative_tolerance else 0
+
+            parameters = candidate
+            cost = candidate_cost
+            gradient = candidate_gradient
+            weighted_elastic_energy = candidate_weighted_elastic_energy
+            iterations += 1
+
+            registration_cost = cost - weighted_elastic_energy
+
+            console.print(
+                f"Iteration {iterations}: q={quadrature_order}, J={cost:.8f}, J_V={registration_cost:.8f}, "
+                f"muR={weighted_elastic_energy:.8f}, |g|={np.linalg.norm(gradient):.8f}, "
+                f"|dU|_inf={np.linalg.norm(s, ord=np.inf):.4f}, step={step:.6f}, reduction={relative_reduction:.5%}"
+            )
+
+        console.print(
+            f"Iterations: {iterations}, objective evaluations: {evaluations}, "
+            f"final quadrature order: {quadrature_order}"
+        )
+        console.print(f"Final gradient infinity norm: {np.linalg.norm(gradient, ord=np.inf):.8e}")
+
+        return parameters.reshape(control_shape).copy(), cost
+
+    @staticmethod
+    def _compute_lbfgs_direction(
+        gradient: np.ndarray, history: list[tuple[np.ndarray, np.ndarray, float]]
+    ) -> np.ndarray:
+        """Compute the L-BFGS search direction using the two-loop recursion."""
+        q = gradient.copy()
+        alphas = []
+
+        for s, y, rho in reversed(history):
+            alpha = rho * np.dot(s, q)
+            alphas.append(alpha)
+            q -= alpha * y
+
+        if history:
+            s, y, _ = history[-1]
+            scaling = np.dot(s, y) / np.dot(y, y)
+            r = scaling * q
         else:
-            console.print(f"[bold yellow]⚠ Warning:[/bold yellow] {result.message}")
+            r = q
 
-        console.print(f"Iterations: {result.nit}, objective evaluations: {evaluations}")
+        for (s, y, rho), alpha in zip(history, reversed(alphas), strict=True):
+            beta = rho * np.dot(y, r)
+            r += s * (alpha - beta)
 
-        return best_displacements, best_cost
+        return -r
 
     def _compute_labeled_voxelisation(self, nearest_sweep_indices: np.ndarray) -> np.ndarray:
         labels = nearest_sweep_indices.astype(np.uint32) + 1
@@ -1325,14 +1500,9 @@ def _compute_interface_fields_kernel(
                 )
 
 
-@njit(inline="always")
-def _compute_void_cost(distance: float, quadratic_coefficient: float) -> float:
-    return distance + quadratic_coefficient * max(0.0, distance) ** 2
-
-
 @njit(parallel=True, cache=True)
 def _compute_translation_cost_kernel(
-    interface_indicator: np.ndarray, void_distance_field: np.ndarray, offset: np.ndarray, quadratic_coefficient: float
+    interface_indicator: np.ndarray, void_distance_field: np.ndarray, offset: np.ndarray
 ) -> float:
     nx, ny, nz = void_distance_field.shape
     ox, oy, oz = offset
@@ -1348,8 +1518,7 @@ def _compute_translation_cost_kernel(
 
             for k in range(nz):
                 weight = np.float64(interface_indicator[ii, jj, k + oz])
-                distance = np.float64(void_distance_field[i, j, k])
-                void_cost = _compute_void_cost(distance, quadratic_coefficient)
+                void_cost = np.float64(void_distance_field[i, j, k])
 
                 numerator += weight * void_cost
                 denominator += weight
@@ -1366,7 +1535,6 @@ def _compute_translation_sensitivities_kernel(
     void_distance_field: np.ndarray,
     offset: np.ndarray,
     step: int,
-    quadratic_coefficient: float,
 ) -> np.ndarray:
     nx, ny, nz = void_distance_field.shape
     ox, oy, oz = offset
@@ -1388,8 +1556,7 @@ def _compute_translation_sensitivities_kernel(
             for k in range(nz):
                 kk = k + oz
 
-                distance = np.float64(void_distance_field[i, j, k])
-                void_cost = _compute_void_cost(distance, quadratic_coefficient)
+                void_cost = np.float64(void_distance_field[i, j, k])
 
                 xp = np.float64(interface_indicator[ii + step, jj, kk])
                 xm = np.float64(interface_indicator[ii - step, jj, kk])
@@ -1604,14 +1771,14 @@ def _compute_registration_cost_and_gradient_kernel(
     interface_indicator: np.ndarray,
     interface_origin: np.ndarray,
     void_distance_field: np.ndarray,
-    quadratic_coefficient: float,
-) -> tuple[float, np.ndarray]:
+) -> tuple[float, np.ndarray, bool]:
     nx, ny, nz = void_distance_field.shape
     cx, cy, cz = control_shape
 
     numerator = 0.0
     denominator = 0.0
     invalid_count = 0
+    inversion_count = 0
 
     plane_numerator = np.zeros((nx, cy, cz, 2, 3), dtype=np.float64)
     plane_denominator = np.zeros_like(plane_numerator)
@@ -1692,12 +1859,15 @@ def _compute_registration_cost_and_gradient_kernel(
 
                 jacobian, cofactor = _compute_jacobian_and_cofactor(F)
 
-                if not np.isfinite(jacobian) or (indicator != 0.0 and jacobian <= 0.0):
+                if not np.isfinite(jacobian):
                     invalid_count += 1
                     continue
 
-                distance = np.float64(void_distance_field[i, j, k])
-                void_cost = _compute_void_cost(distance, quadratic_coefficient)
+                if indicator != 0.0 and jacobian <= 0.0:
+                    inversion_count += 1
+                    continue
+
+                void_cost = np.float64(void_distance_field[i, j, k])
 
                 weight = indicator * jacobian
 
@@ -1741,8 +1911,14 @@ def _compute_registration_cost_and_gradient_kernel(
                         )
                         plane_denominator[i, jy + b, c, 1, d] += wy * row_denominator[c, 1, d]
 
-    if invalid_count > 0 or denominator <= 0.0 or not np.isfinite(numerator) or not np.isfinite(denominator):
-        return np.inf, np.full((cx, cy, cz, 3), np.nan)
+    if (
+        invalid_count > 0
+        or inversion_count > 0
+        or denominator <= 0.0
+        or not np.isfinite(numerator)
+        or not np.isfinite(denominator)
+    ):
+        return np.inf, np.full((cx, cy, cz, 3), np.nan), inversion_count > 0
 
     cost = numerator / denominator
 
@@ -1765,7 +1941,7 @@ def _compute_registration_cost_and_gradient_kernel(
 
     gradient /= denominator
 
-    return cost, gradient
+    return cost, gradient, False
 
 
 @njit(parallel=True, cache=True)

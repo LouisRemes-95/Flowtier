@@ -15,7 +15,7 @@
                 "-n", "segmented_doi_voxelisation",
                 "-p", "0.001",
                 "-bd", "0", "1", "0",
-                "-qc", "0"
+                "-cs", "0.05"
             ]
         }
     ]

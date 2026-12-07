@@ -83,11 +83,18 @@ def build_parser() -> RichArgumentParser:
         help="Build direction when 3D printing",
     )
     parser.add_argument(
-        "-qc",
-        "--quadratic-coefficient",
+        "-cs",
+        "--control-spacing",
         type=float,
-        default=0.1,
-        help="Coefficient of the quadratic penalty for positive void distances (0 recovers the linear objective).",
+        required=True,
+        help=r"Target B-spline control grid spacing in \[mm]",
+    )
+    parser.add_argument(
+        "-orl",
+        "--optimisation-relative-tolerance",
+        type=float,
+        default=1e-4,
+        help="Relative objective reduction tolerance (1e-4 corresponds to 0.01%)",
     )
 
     return parser
@@ -142,7 +149,12 @@ def main() -> int:
         output_path = resolve_output(surface_path, args.output_dir, args.output_name)
 
         app_config = AppConfig(surface_path, centerlines_path, cross_section_state_path, output_path, args.mode)
-        alg_config = AlgConfig(args.precision, np.array(args.build_direction), args.quadratic_coefficient)
+        alg_config = AlgConfig(
+            precision=args.precision,
+            build_direction=np.array(args.build_direction),
+            control_spacing=args.control_spacing,
+            optimisation_relative_tolerance=args.optimisation_relative_tolerance,
+        )
 
         return run_flowtier_studio(app_config, alg_config)
 
