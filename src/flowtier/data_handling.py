@@ -434,7 +434,7 @@ class DomainData:
 
         basis = self._precompute_bspline_basis(self._grid_shape, displacements.shape[:3], control_spacing)
 
-        mu = 10_000.0
+        mu = 100.0
         beta = 1.0
 
         with timed("Local deformation optimisation"):
