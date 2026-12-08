@@ -39,8 +39,6 @@ from PySide6.QtWidgets import (
 )
 from pyvista import PolyData
 from pyvistaqt import QtInteractor
-from rich.live import Live
-from rich.text import Text
 
 from flowtier.common import UserError, console
 from flowtier.data_handling import AlgConfig, DomainData
@@ -816,17 +814,16 @@ def run_flowtier_studio(app_config: AppConfig, alg_config: AlgConfig) -> int:
         )
 
     if mode == Mode.SILENT:
-        with console.status("Computing segmentation..."):
-            app_state.update_segmentation()
+        app_state.update_segmentation()
 
     else:
         app = QApplication.instance() or QApplication(sys.argv)
         app.setStyleSheet(STYLE_SHEET)
 
-        with Live(Text.from_markup("Opening Flowtier Studio..."), console=console, transient=True):
-            window = FlowtierStudio(app_state, app_config)
-            window.show()
-            exit_code = app.exec()
+        window = FlowtierStudio(app_state, app_config)
+        window.show()
+
+        exit_code = app.exec()
 
         if exit_code != 0:
             return exit_code
@@ -839,7 +836,8 @@ def run_flowtier_studio(app_config: AppConfig, alg_config: AlgConfig) -> int:
     try:
         rel = app_config.output_path.relative_to(Path.cwd())
     except ValueError:
-        rel = app_config.output_path  # fallback to absolute path
+        rel = app_config.output_path
+
     console.print(f"💾 Wrote labelled voxelisation to {rel}", highlight=False)
 
     return 0

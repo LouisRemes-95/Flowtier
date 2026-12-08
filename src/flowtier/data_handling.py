@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -13,7 +14,7 @@ from pyvista import PolyData
 from rich.progress import BarColumn, Progress, TextColumn
 from scipy.ndimage import binary_dilation, binary_erosion, binary_propagation
 
-from flowtier.common import UserError, console, timed
+from flowtier.common import UserError, console
 
 
 @dataclass(frozen=True)
@@ -25,9 +26,22 @@ class AlgConfig:
     voxel_levels: int = 3
     control_levels: int = 3
     iterations_per_level: int = 100
+    verbose: bool = False
+
+
+@contextmanager
+def _segmentation_status(message: str, completed: str):
+    start = perf_counter()
+    with console.status(f"{message}...", spinner="dots"):
+        yield
+    console.print(f"  [green]✔[/green] {completed} ({perf_counter() - start:.3f} s)")
 
 
 class DomainData:
+    def _log(self, message: str) -> None:
+        if getattr(self, "_verbose", False):
+            console.print(message)
+
     def __init__(self, surface_path: Path, center_lines_path: Path, alg_config: AlgConfig) -> None:
         self.warnings: list[str] = []
 
@@ -53,6 +67,7 @@ class DomainData:
         self._voxel_levels = alg_config.voxel_levels
         self._control_levels = alg_config.control_levels
         self._iterations_per_level = alg_config.iterations_per_level
+        self._verbose = alg_config.verbose
         self._cross_section_scale = 1
 
         self._set_build_direction(alg_config.build_direction)
@@ -440,7 +455,9 @@ class DomainData:
         if self._indicator_cross_section is None or not np.array_equal(cross_section, self._indicator_cross_section):
             self._indicator_cross_section = None
 
-            with timed("Reference interface indicator"):
+            with _segmentation_status(
+                "Computing reference interface indicator", "Reference interface indicator computed"
+            ):
                 self._compute_interface_fields(
                     distance_field,
                     self._interface_indicator.shape,
@@ -461,6 +478,8 @@ class DomainData:
         level._precision = self._precision * factor
         level._grid_shape = (self._grid_shape - 1) // factor + 1
         level._relative_tolerance = self._relative_tolerance
+        level._verbose = getattr(self, "_verbose", False)
+        level._profile = getattr(self, "_profile", False)
         level._cross_section_scale = factor
         level._void_distance_field = np.ascontiguousarray(
             self._void_distance_field[::factor, ::factor, ::factor] / factor
@@ -489,61 +508,64 @@ class DomainData:
         mu = 0.1
         beta = 1.0
 
-        with timed("Multilevel optimisation"):
-            for index, (factor, control) in enumerate(schedule, 1):
-                console.print(
-                    f"Level {index}/{len(schedule)}: precision={self._precision * factor:.6f} mm, "
-                    f"control target={self._control_spacing * 2**control:.6f} mm"
-                )
+        start = perf_counter()
+        console.print("\n[bold]Segmentation[/bold]")
+        for index, (factor, control) in enumerate(schedule, 1):
+            console.print(
+                f"Level {index}/{len(schedule)}: precision={self._precision * factor:.6f} mm, "
+                f"control target={self._control_spacing * 2**control:.6f} mm"
+            )
 
-                if factor != previous_factor:
-                    level = None
-                    level = self._make_registration_level(factor)
-                    level._prepare_interface_indicator(cross_section, distance_field)
+            if factor != previous_factor:
+                level = None
+                level = self._make_registration_level(factor)
+                level._prepare_interface_indicator(cross_section, distance_field)
 
-                if displacements is None:
-                    with timed("Global translation optimisation"):
-                        translation, cost = level._optimise_translation(distance_field)
+            if displacements is None:
+                with _segmentation_status("Optimising global translation", "Global translation optimised"):
+                    translation, cost = level._optimise_translation(distance_field)
                     if not np.isfinite(cost):
                         raise UserError("No finite global translation objective found.")
-                    translation_mm = translation * level._precision
-                    console.print(f"Optimal translation: {translation_mm} mm, cost={cost:.8f}")
-                    displacements = np.empty((*tuple(n_cells + 3), 3), dtype=np.float64)
-                    displacements[:] = translation_mm
-                elif control != previous_control:
-                    displacements = _refine_displacement_grid(displacements)
-                    n_cells *= 2
-                    physical_spacing = domain_size / n_cells
+                translation_mm = translation * level._precision
+                self._log(f"Optimal translation: {translation_mm} mm, cost={cost:.8f}")
+                displacements = np.empty((*tuple(n_cells + 3), 3), dtype=np.float64)
+                displacements[:] = translation_mm
+            elif control != previous_control:
+                displacements = _refine_displacement_grid(displacements)
+                n_cells *= 2
+                physical_spacing = domain_size / n_cells
 
-                control_spacing = physical_spacing / level._precision
-                basis = self._precompute_bspline_basis(level._grid_shape, displacements.shape[:3], control_spacing)
-                console.print(f"Control grid: {displacements.shape[:3]}, spacing={physical_spacing} mm")
+            control_spacing = physical_spacing / level._precision
+            basis = self._precompute_bspline_basis(level._grid_shape, displacements.shape[:3], control_spacing)
+            self._log(f"Control grid: {displacements.shape[:3]}, spacing={physical_spacing} mm")
 
-                with timed(f"Local deformation optimisation (level {index})"):
-                    displacements, objective, quadrature_order = level._optimise_displacement(
-                        displacements,
-                        control_spacing,
-                        basis,
-                        distance_field,
-                        mu,
-                        beta,
-                        max_iterations=self._iterations_per_level,
-                        initial_quadrature_order=quadrature_order,
-                        translation_mm=translation_mm,
-                    )
+            with _segmentation_status("Optimising local deformation", "Local deformation optimisation finished"):
+                displacements, objective, quadrature_order = level._optimise_displacement(
+                    displacements,
+                    control_spacing,
+                    basis,
+                    distance_field,
+                    mu,
+                    beta,
+                    max_iterations=self._iterations_per_level,
+                    initial_quadrature_order=quadrature_order,
+                    translation_mm=translation_mm,
+                )
 
-                previous_factor = factor
-                previous_control = control
+            previous_factor = factor
+            previous_control = control
 
         assert level is self and displacements is not None and translation_mm is not None
         self._translation = np.rint(translation_mm / self._precision).astype(int)
         correction_norms = np.linalg.norm(displacements - translation_mm, axis=-1)
-        console.print(f"Optimal objective: {objective:.8f} mm")
-        console.print(f"Mean control coefficient correction: {np.mean(correction_norms):.6f} mm")
-        console.print(f"Maximum control coefficient correction: {np.max(correction_norms):.6f} mm")
+        self._log(f"Final objective: {objective:.8f} mm")
+        self._log(f"Mean control coefficient correction: {np.mean(correction_norms):.6f} mm")
+        self._log(f"Maximum control coefficient correction: {np.max(correction_norms):.6f} mm")
 
-        with timed("Deformed labelled voxelisation"):
+        with _segmentation_status("Computing labelled voxelisation", "Labelled voxelisation computed"):
             labels = self._compute_deformed_labeled_voxelisation(displacements / self._precision, basis, distance_field)
+
+        console.print(f"[green]✔[/green] Segmentation completed ({perf_counter() - start:.3f} s)")
 
         return labels
 
@@ -699,7 +721,7 @@ class DomainData:
         )
         cost = self._compute_translation_cost(translation, self._interface_indicator, self._interface_origin)
 
-        console.print(f"Initial translation: {translation}, cost={cost:.8f}")
+        self._log(f"Initial translation: {translation}, cost={cost:.8f}")
 
         for iteration in range(max_iterations):
             self._interface_indicator, self._interface_origin = self._ensure_translation_region(
@@ -768,9 +790,9 @@ class DomainData:
 
             if best_cost >= cost:
                 if np.isfinite(cost):
-                    console.print(f"Translation optimisation converged after {iteration} accepted iterations.")
+                    self._log(f"Translation optimisation converged after {iteration} accepted iterations.")
                 else:
-                    console.print("[bold yellow]⚠ Warning:[/bold yellow] No finite translation cost found.")
+                    raise UserError("No finite translation cost found.")
 
                 return translation, cost
 
@@ -965,16 +987,18 @@ class DomainData:
 
         kernel_time = perf_counter() - start
 
-        console.print(
-            f"Registration timing: region={region_time:.3f}s, "
-            f"contraction={contraction_time:.3f}s, kernel={kernel_time:.3f}s"
-        )
+        if getattr(self, "_profile", False):
+            console.print(
+                f"Registration timing: region={region_time:.3f}s, "
+                f"contraction={contraction_time:.3f}s, kernel={kernel_time:.3f}s"
+            )
 
-        console.print(
-            f"Cache: shape={self._interface_indicator.shape}, "
-            f"indicator={self._interface_indicator.nbytes / 1024**3:.3f} GiB, "
-            f"centerlines={self._nearest_centerline_indices.nbytes / 1024**3:.3f} GiB"
-        )
+        if getattr(self, "_profile", False):
+            console.print(
+                f"Cache: shape={self._interface_indicator.shape}, "
+                f"indicator={self._interface_indicator.nbytes / 1024**3:.3f} GiB, "
+                f"centerlines={self._nearest_centerline_indices.nbytes / 1024**3:.3f} GiB"
+            )
 
         return self._precision * cost, self._precision * gradient, missed_inversion
 
@@ -998,7 +1022,8 @@ class DomainData:
         elastic_time = perf_counter() - start
 
         if not np.isfinite(elastic_energy):
-            console.print(f"Timing: q={quadrature_order}, elastic={elastic_time:.3f}s, invalid elastic energy")
+            if getattr(self, "_profile", False):
+                console.print(f"Timing: q={quadrature_order}, elastic={elastic_time:.3f}s, invalid elastic energy")
             return np.inf, np.full_like(displacements, np.nan), np.inf, False
 
         start = perf_counter()
@@ -1009,9 +1034,10 @@ class DomainData:
 
         registration_time = perf_counter() - start
 
-        console.print(
-            f"Timing: q={quadrature_order}, elastic={elastic_time:.3f}s, registration={registration_time:.3f}s"
-        )
+        if getattr(self, "_profile", False):
+            console.print(
+                f"Timing: q={quadrature_order}, elastic={elastic_time:.3f}s, registration={registration_time:.3f}s"
+            )
 
         if not np.isfinite(registration_cost):
             return np.inf, np.full_like(displacements, np.nan), mu * elastic_energy, missed_inversion
@@ -1090,27 +1116,40 @@ class DomainData:
             new_cost, new_gradient, new_elastic_energy, _ = objective(trial)
 
             if not is_admissible(new_cost, new_gradient):
-                console.print(
-                    "[bold yellow]⚠ Warning:[/bold yellow] Previous deformation inadmissible at higher "
-                    "quadrature order; rolling back."
-                )
+                self._log("Previous deformation inadmissible at current quadrature order; recovering.")
+                upper = 1.0
+                lower = 0.0
 
                 for rollback in range(1, max_line_search_iterations + 1):
                     fraction = reduction_factor**rollback
-                    trial = reference + fraction * correction
-                    new_cost, new_gradient, new_elastic_energy, _ = objective(trial)
-
-                    if is_admissible(new_cost, new_gradient):
-                        console.print(f"Retained deformation correction: {fraction:.2%}")
+                    candidate = reference + fraction * correction
+                    result = objective(candidate)
+                    if is_admissible(result[0], result[1]):
+                        lower = fraction
+                        trial = candidate
+                        new_cost, new_gradient, new_elastic_energy, _ = result
                         break
+                    upper = fraction
                 else:
                     trial = reference.copy()
                     new_cost, new_gradient, new_elastic_energy, _ = objective(trial)
-
                     if not is_admissible(new_cost, new_gradient):
-                        raise UserError("Invalid reference deformation at higher quadrature order.")
+                        raise UserError("Invalid reference deformation at current quadrature order.")
 
-            console.print(f"Quadrature order {quadrature_order}: J={new_cost:.8f}")
+                for _ in range(6):
+                    fraction = 0.5 * (lower + upper)
+                    candidate = reference + fraction * correction
+                    result = objective(candidate)
+                    if is_admissible(result[0], result[1]):
+                        lower = fraction
+                        trial = candidate
+                        new_cost, new_gradient, new_elastic_energy, _ = result
+                    else:
+                        upper = fraction
+
+                self._log(f"Retained deformation correction: {lower:.2%}")
+
+            self._log(f"Quadrature order {quadrature_order}: J={new_cost:.8f}")
 
             return trial, new_cost, new_gradient, new_elastic_energy
 
@@ -1123,65 +1162,54 @@ class DomainData:
         if not is_admissible(cost, gradient):
             parameters, cost, gradient, weighted_elastic_energy = refine_quadrature(quadrature_order)
 
-        console.print(
-            f"Quadrature order {quadrature_order}: initial objective={cost:.8f}, |g|={np.linalg.norm(gradient):.8f}"
-        )
+        self._log(f"Quadrature order {quadrature_order}: initial objective={cost:.8f}")
+        termination = "maximum_iterations"
 
         while True:
             gradient_norm = np.linalg.norm(gradient, ord=np.inf)
-            converged = gradient_norm <= gradient_tolerance or small_reductions >= relative_tolerance_patience
-
-            if converged:
-                if gradient_norm <= gradient_tolerance:
-                    console.print("Local deformation optimisation converged (gradient tolerance).")
-                else:
-                    console.print(
-                        f"Relative objective tolerance reached ({self._relative_tolerance:.5%}, "
-                        f"{relative_tolerance_patience} consecutive iterations)."
-                    )
+            if gradient_norm <= gradient_tolerance:
+                termination = "gradient_converged"
                 break
-
+            if small_reductions >= relative_tolerance_patience:
+                termination = "relative_converged"
+                break
             if iterations >= max_iterations:
-                console.print(
-                    f"[bold yellow]⚠ Warning:[/bold yellow] Maximum number of iterations ({max_iterations}) reached."
-                )
                 break
 
             accepted = False
             refine = False
             invalid_trials = 0
+            restricted = False
+            fallback = None
 
             for attempt in range(2):
+                accepted = False
                 if attempt == 1:
-                    if not history:
-                        break
                     history.clear()
+                    self._log("Resetting L-BFGS history; retrying with steepest descent.")
 
                 direction = self._compute_lbfgs_direction(gradient, history)
-
                 if not np.all(np.isfinite(direction)) or np.dot(gradient, direction) >= 0.0:
                     history.clear()
                     direction = -gradient.copy()
 
                 direction_norm = np.linalg.norm(direction, ord=np.inf)
-
                 if not np.isfinite(direction_norm) or direction_norm <= 0.0:
                     break
 
-                if not history:
+                using_history = bool(history)
+                if not using_history:
                     direction *= initial_increment / direction_norm
 
                 directional_derivative = np.dot(gradient, direction)
                 step = 1.0
+                attempt_invalid = 0
 
                 for _ in range(max_line_search_iterations):
                     candidate = parameters + step * direction
-                    (
-                        candidate_cost,
-                        candidate_gradient,
-                        candidate_weighted_elastic_energy,
-                        missed_inversion,
-                    ) = objective(candidate)
+                    candidate_cost, candidate_gradient, candidate_weighted_elastic_energy, missed_inversion = objective(
+                        candidate
+                    )
 
                     if missed_inversion and quadrature_order < maximum_quadrature_order:
                         refine = True
@@ -1189,47 +1217,62 @@ class DomainData:
 
                     if not is_admissible(candidate_cost, candidate_gradient):
                         invalid_trials += 1
+                        attempt_invalid += 1
                         step *= reduction_factor
                         continue
 
-                    if (
-                        candidate_cost < cost
-                        and candidate_cost <= cost + armijo_coefficient * step * directional_derivative
+                    if candidate_cost < cost and (
+                        candidate_cost <= cost + armijo_coefficient * step * directional_derivative
                     ):
                         accepted = True
                         break
 
                     step *= reduction_factor
 
-                if accepted or refine:
+                if refine:
+                    break
+
+                restricted = attempt_invalid >= 6 and (not accepted or step <= 1 / 64)
+                if accepted:
+                    if not restricted or not using_history or attempt == 1:
+                        break
+                    fallback = (candidate, candidate_cost, candidate_gradient, candidate_weighted_elastic_energy, step)
+                if not using_history:
                     break
 
             if invalid_trials:
-                console.print(f"Rejected invalid trials: {invalid_trials}")
+                self._log(f"Rejected invalid trials: {invalid_trials}")
 
             if refine:
-                console.print("Interface Jacobian violation missed by Gauss points; increasing quadrature order.")
+                self._log("Interface Jacobian violation missed by Gauss points; increasing quadrature order.")
                 parameters, cost, gradient, weighted_elastic_energy = refine_quadrature(quadrature_order + 1)
                 continue
 
+            if fallback is not None and (not accepted or (restricted and fallback[1] < candidate_cost)):
+                candidate, candidate_cost, candidate_gradient, candidate_weighted_elastic_energy, step = fallback
+                accepted = True
+                restricted = True
+
             if not accepted:
-                console.print("[bold yellow]⚠ Warning:[/bold yellow] No admissible descent step found.")
+                termination = "jacobian_stagnation" if invalid_trials else "line_search_failed"
                 break
 
             s = candidate - parameters
             y = candidate_gradient - gradient
-
             curvature = np.dot(s, y)
             curvature_threshold = curvature_tolerance * np.linalg.norm(s) * np.linalg.norm(y)
 
-            if np.isfinite(curvature) and curvature > curvature_threshold and curvature > 0.0:
+            if not restricted and np.isfinite(curvature) and curvature > curvature_threshold and curvature > 0.0:
                 if len(history) == max_history:
                     history.pop(0)
-
                 history.append((s, y, 1.0 / curvature))
 
             relative_reduction = (cost - candidate_cost) / max(abs(cost), np.finfo(np.float64).eps)
-            small_reductions = small_reductions + 1 if relative_reduction <= self._relative_tolerance else 0
+            if restricted:
+                small_reductions = 0
+                history.clear()
+            else:
+                small_reductions = small_reductions + 1 if relative_reduction <= self._relative_tolerance else 0
 
             parameters = candidate
             cost = candidate_cost
@@ -1237,20 +1280,37 @@ class DomainData:
             weighted_elastic_energy = candidate_weighted_elastic_energy
             iterations += 1
 
-            registration_cost = cost - weighted_elastic_energy
-
-            console.print(
-                f"Iteration {iterations}: q={quadrature_order}, J={cost:.8f}, J_V={registration_cost:.8f}, "
-                f"muR={weighted_elastic_energy:.8f}, |g|={np.linalg.norm(gradient):.8f}, "
+            self._log(
+                f"Iteration {iterations}: q={quadrature_order}, J={cost:.8f}, "
+                f"J_V={cost - weighted_elastic_energy:.8f}, "
+                f"muR={weighted_elastic_energy:.8f}, |g|_inf={np.linalg.norm(gradient, ord=np.inf):.8e}, "
                 f"|dU|_inf={np.linalg.norm(s, ord=np.inf):.6f} mm, step={step:.6f}, "
                 f"reduction={relative_reduction:.5%}"
             )
 
-        console.print(
-            f"Iterations: {iterations}, objective evaluations: {evaluations}, "
-            f"final quadrature order: {quadrature_order}"
+            if restricted and relative_reduction <= self._relative_tolerance:
+                termination = "jacobian_stagnation"
+                break
+
+        if not is_admissible(cost, gradient):
+            raise UserError("Invalid final deformation.")
+
+        self._last_termination = termination
+
+        if termination == "maximum_iterations":
+            console.print(f"  [yellow]⚠ Maximum number of iterations ({max_iterations}) reached.[/yellow]")
+
+        self._log(
+            f"Termination: {termination.replace('_', ' ')}\n"
+            f"Accepted iterations: {iterations}\n"
+            f"Objective evaluations: {evaluations}\n"
+            f"Registration cost: {cost - weighted_elastic_energy:.8f} mm\n"
+            f"Weighted elastic energy: {weighted_elastic_energy:.8f} mm\n"
+            f"Final objective: {cost:.8f} mm\n"
+            f"Final gradient infinity norm: {np.linalg.norm(gradient, ord=np.inf):.8e}\n"
+            f"Final quadrature order: {quadrature_order}\n"
+            "Sampled Jacobian checks: Passed"
         )
-        console.print(f"Final gradient infinity norm: {np.linalg.norm(gradient, ord=np.inf):.8e}")
 
         return parameters.reshape(control_shape).copy(), cost, quadrature_order
 
