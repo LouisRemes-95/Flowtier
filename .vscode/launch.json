@@ -10,10 +10,13 @@
             "args": [
                 "${workspaceFolder}/test/input/smoothed_interface.ply",
                 "${workspaceFolder}/test/input/filament_center_lines.npz",
+                "-css", "${workspaceFolder}/test/input/cross_section_state.npz",
                 "-o", "${workspaceFolder}/test/output/",
                 "-n", "segmented_doi_voxelisation",
                 "-p", "0.005",
-                "-bd", "0", "1", "0"
+                "-bd", "0", "1", "0",
+                "-cs", "0.05",
+                "-ml", "9"
             ]
         }
     ]

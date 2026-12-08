@@ -39,8 +39,6 @@ from PySide6.QtWidgets import (
 )
 from pyvista import PolyData
 from pyvistaqt import QtInteractor
-from rich.live import Live
-from rich.text import Text
 
 from flowtier.common import UserError, console
 from flowtier.data_handling import AlgConfig, DomainData
@@ -78,6 +76,7 @@ class AppState(QObject):
         self._worker = None
         self._pending = False
         self._revision = 0
+        self._segmentation_revision: int | None = None
 
     @property
     def is_computing(self) -> bool:
@@ -96,9 +95,14 @@ class AppState(QObject):
         np.savez_compressed(path, cross_section=self.domain_data.cropped_cross_section)
 
     def update_segmentation(self) -> None:
+        self._segmentation_revision = None
         self.domain_data.update_segmentation()
+        self._segmentation_revision = self._revision
 
     def save_segmentation(self, path: Path) -> None:
+        if self.is_computing or self._segmentation_revision != self._revision:
+            raise UserError("No valid segmentation for the current cross-section. No output was written.")
+
         self.domain_data.save_segmentation(path)
 
     def update_sweep(self) -> None:
@@ -109,6 +113,7 @@ class AppState(QObject):
 
     def _start_sweep(self) -> None:
         self._pending = False
+        self._segmentation_revision = None
 
         self._worker = SweepWorker(self._domain_data, self._domain_data.cross_section.copy(), self._revision)
 
@@ -120,18 +125,13 @@ class AppState(QObject):
         self._worker.start()
 
     def _on_sweep_ready(
-        self,
-        revision: int,
-        confidence: np.ndarray,
-        indices: np.ndarray,
-        labels: np.ndarray,
-        surfaces: list[PolyData],
-        sweep_surface: PolyData,
+        self, revision: int, labels: np.ndarray, surfaces: list[PolyData], sweep_surface: PolyData
     ) -> None:
         if revision != self._revision:
             return
 
-        self._domain_data.apply_sweep_dependencies(confidence, indices, labels)
+        self._domain_data.apply_segmentation(labels)
+        self._segmentation_revision = revision
 
         self.sweep_changed.emit(surfaces, sweep_surface)
 
@@ -732,10 +732,15 @@ class CrossSectionSketcher(QGraphicsView):
 
 
 class SweepWorker(QThread):
-    result_ready = Signal(int, object, object, object, object, object)
+    result_ready = Signal(int, object, object, object)
     failed = Signal(str)
 
-    def __init__(self, domain_data: DomainData, cross_section: np.ndarray, revision: int) -> None:
+    def __init__(
+        self,
+        domain_data: DomainData,
+        cross_section: np.ndarray,
+        revision: int,
+    ) -> None:
         super().__init__()
 
         self._domain_data = domain_data
@@ -744,10 +749,13 @@ class SweepWorker(QThread):
 
     def run(self) -> None:
         try:
-            confidence, indices, labels, surfaces = self._domain_data.compute_segmentation(self._cross_section)
+            labels = self._domain_data.compute_segmentation(self._cross_section)
+
+            surfaces = self._domain_data.compute_plotting_surfaces(labels)
+
             sweep_surface = self._domain_data.compute_sweep_surface(self._cross_section)
 
-            self.result_ready.emit(self._revision, confidence, indices, labels, surfaces, sweep_surface)
+            self.result_ready.emit(self._revision, labels, surfaces, sweep_surface)
 
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -814,22 +822,21 @@ def run_flowtier_studio(app_config: AppConfig, alg_config: AlgConfig) -> int:
         )
 
     if mode == Mode.SILENT:
-        with console.status("Computing segmentation..."):
-            app_state.update_segmentation()
+        app_state.update_segmentation()
 
     else:
         app = QApplication.instance() or QApplication(sys.argv)
         app.setStyleSheet(STYLE_SHEET)
 
-        with Live(Text.from_markup("Opening Flowtier Studio..."), console=console, transient=True):
-            window = FlowtierStudio(app_state, app_config)
-            window.show()
-            exit_code = app.exec()
+        window = FlowtierStudio(app_state, app_config)
+        window.show()
+
+        exit_code = app.exec()
 
         if exit_code != 0:
             return exit_code
 
-        console.print("[green]✔ Segmentation handling complete[/green]")
+        console.print("\n[green]✔ Segmentation handling complete[/green]")
 
     with console.status("Writing outputs..."):
         app_state.save_segmentation(app_config.output_path)
@@ -837,7 +844,8 @@ def run_flowtier_studio(app_config: AppConfig, alg_config: AlgConfig) -> int:
     try:
         rel = app_config.output_path.relative_to(Path.cwd())
     except ValueError:
-        rel = app_config.output_path  # fallback to absolute path
+        rel = app_config.output_path
+
     console.print(f"💾 Wrote labelled voxelisation to {rel}", highlight=False)
 
     return 0

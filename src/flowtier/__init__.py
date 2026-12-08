@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from flowtier!")
+"""Interactive filament segmentation from interface geometry and filament centerlines."""

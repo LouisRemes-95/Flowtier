@@ -9,7 +9,8 @@ from rich.traceback import install
 from rich_argparse import RichHelpFormatter
 
 from flowtier.common import UserError, console
-from flowtier.studio import AlgConfig, AppConfig, Mode, run_flowtier_studio
+from flowtier.data_handling import AlgConfig
+from flowtier.studio import AppConfig, Mode, run_flowtier_studio
 
 install(show_locals=True)
 
@@ -17,7 +18,8 @@ install(show_locals=True)
 class RichArgumentParser(argparse.ArgumentParser):
     @override
     def error(self, message: str) -> NoReturn:
-        console.print(f"[bold red]✖ Argument error:[/bold red] {message}\n")
+        console.print(f"[bold red]✖ Argument error:[/bold red] {message}", highlight=False)
+        console.print()
         self.print_help()
         raise SystemExit(2)
 
@@ -25,63 +27,130 @@ class RichArgumentParser(argparse.ArgumentParser):
 def build_parser() -> RichArgumentParser:
     parser = RichArgumentParser(
         prog="Flowtier",
-        description="Interface to segment filaments by sketching the filament center cross-section"
-        "given the filament center lines",
+        description="Interactive filament segmentation from a solid-void interface, filament centerlines "
+        "and a representative filament cross-section.",
         formatter_class=RichHelpFormatter,
         allow_abbrev=False,
     )
 
-    parser.add_argument(
+    input_group = parser.add_argument_group("Input options")
+
+    input_group.add_argument(
         "surface_path",
         type=Path,
-        help="Path to the input triangulation in a .ply file, representing the solid-void interface",
+        help="Path to the triangulated solid-void interface (.ply)",
     )
-    parser.add_argument(
+    input_group.add_argument(
         "centerlines_path",
         type=Path,
-        help="Path to the filament center lines in a .npz file",
+        help="Path to the filament centerlines (.npz)",
     )
-    parser.add_argument(
+    input_group.add_argument(
         "-css",
         "--cross-section-state-path",
         type=Path,
-        help="Path to a cross section state in a .npz file",
+        help="Path to the saved cross-section state (.npz)",
     )
-    parser.add_argument(
+
+    output_group = parser.add_argument_group("Output options")
+
+    output_group.add_argument(
         "-o",
         "--output-dir",
         type=Path,
-        help="Path to the directory where outputs should be saved",
+        help="Output directory (default: input surface directory)",
     )
-    parser.add_argument(
+    output_group.add_argument(
         "-n",
         "--output-name",
         type=str,
-        help="Name of the output file without suffix",
+        help="Output filename without extension (default: input surface name)",
     )
-    parser.add_argument(
+
+    algorithm_group = parser.add_argument_group("Algorithm options")
+
+    algorithm_group.add_argument(
+        "-p",
+        "--precision",
+        type=float,
+        required=True,
+        help=r"Final voxel size in \[mm]",
+    )
+    algorithm_group.add_argument(
+        "-bd",
+        "--build-direction",
+        type=float,
+        nargs=3,
+        metavar=("X", "Y", "Z"),
+        required=True,
+        help="Build direction vector",
+    )
+    algorithm_group.add_argument(
+        "-cs",
+        "--control-spacing",
+        type=float,
+        required=True,
+        help=r"Target spacing of the finest B-spline control grid in \[mm]",
+    )
+    algorithm_group.add_argument(
+        "-mu",
+        "--mu",
+        type=float,
+        default=0.1,
+        help="Elastic regularisation coefficient (default: %(default)s)",
+    )
+    algorithm_group.add_argument(
+        "-vl",
+        "--voxel-levels",
+        type=int,
+        default=3,
+        help="Number of voxel resolution levels (default: %(default)s)",
+    )
+    algorithm_group.add_argument(
+        "-cl",
+        "--control-levels",
+        type=int,
+        default=3,
+        help="Number of B-spline control grid levels (default: %(default)s)",
+    )
+    algorithm_group.add_argument(
+        "-il",
+        "--iterations-per-level",
+        type=int,
+        default=100,
+        help="Maximum number of optimisation iterations per level (default: %(default)s)",
+    )
+    algorithm_group.add_argument(
+        "-orl",
+        "--optimisation-relative-tolerance",
+        type=float,
+        default=1e-4,
+        help="Relative objective reduction tolerance (default: %(default)s)",
+    )
+    algorithm_group.add_argument(
+        "-ml",
+        "--max-labels",
+        type=int,
+        default=None,
+        help="Maximum number of filament labels; reclassify excess labels if necessary",
+    )
+
+    execution_group = parser.add_argument_group("Execution options")
+
+    execution_group.add_argument(
         "-m",
         "--mode",
         type=Mode,
         choices=list(Mode),
         default=Mode.RESUME,
-        help=("reset: start fresh in GUI; resume: load previous state in GUI; silent: apply state without opening GUI"),
+        help="Execution mode: reset the cross-section, resume a saved state or run without the GUI "
+        "(default: %(default)s)",
     )
-    parser.add_argument(
-        "-p",
-        "--precision",
-        type=float,
-        default=1,
-        help=r"Voxel grid precision in \[mm]",
-    )
-    parser.add_argument(
-        "-bd",
-        "--build-direction",
-        type=float,
-        nargs=3,
-        default=1,
-        required=True,
-        help="Build direction when 3D printing",
+    execution_group.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Display detailed optimisation and convergence information",
     )
 
     return parser
@@ -97,21 +166,22 @@ def resolve_input_path(path: Path, name: str) -> Path:
 
 
 def resolve_cross_section_state_path(path: Path | None, fallback_dir: Path) -> Path:
-    path = (path or fallback_dir / "cross_section_state").resolve()
+    path = (path or fallback_dir / "cross_section_state.npz").resolve()
+    path = path.with_suffix(".npz")
+
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    return path.with_name(path.name.split(".")[0] + ".npz")
+    return path
 
 
-def resolve_output(input_path: Path, dir: Path | None, name: str | None) -> Path:
-    dir = (dir or input_path.parent).resolve()
+def resolve_output_path(surface_path: Path, output_dir: Path | None, output_name: str | None) -> Path:
+    output_dir = (output_dir or surface_path.parent).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    dir.mkdir(parents=True, exist_ok=True)
+    if output_name is None:
+        output_name = surface_path.name.removesuffix("".join(surface_path.suffixes))
 
-    if name is None:
-        name = input_path.name.removesuffix("".join(input_path.suffixes))
-
-    return (dir / name).with_suffix(".npz")
+    return output_dir / f"{output_name.removesuffix('.npz')}.npz"
 
 
 def main() -> int:
@@ -131,18 +201,36 @@ def main() -> int:
         surface_path = resolve_input_path(args.surface_path, "Surface")
         centerlines_path = resolve_input_path(args.centerlines_path, "Centerlines")
         cross_section_state_path = resolve_cross_section_state_path(
-            args.cross_section_state_path, args.centerlines_path.parent
+            args.cross_section_state_path, centerlines_path.parent
         )
-        output_path = resolve_output(surface_path, args.output_dir, args.output_name)
+        output_path = resolve_output_path(surface_path, args.output_dir, args.output_name)
 
-        app_config = AppConfig(surface_path, centerlines_path, cross_section_state_path, output_path, args.mode)
-        alg_config = AlgConfig(args.precision, np.array(args.build_direction))
+        app_config = AppConfig(
+            surface_path=surface_path,
+            center_lines_path=centerlines_path,
+            cross_section_state_path=cross_section_state_path,
+            output_path=output_path,
+            mode=args.mode,
+        )
+
+        alg_config = AlgConfig(
+            precision=args.precision,
+            build_direction=np.array(args.build_direction),
+            control_spacing=args.control_spacing,
+            mu=args.mu,
+            optimisation_relative_tolerance=args.optimisation_relative_tolerance,
+            voxel_levels=args.voxel_levels,
+            control_levels=args.control_levels,
+            iterations_per_level=args.iterations_per_level,
+            verbose=args.verbose,
+            max_labels=args.max_labels,
+        )
 
         return run_flowtier_studio(app_config, alg_config)
 
-    except UserError as e:
-        console.print(f"[bold red]✖ Error:[/bold red] {e}")
-        raise SystemExit(1) from None
+    except UserError as exc:
+        console.print(f"[bold red]✖ Error:[/bold red] {exc}", highlight=False)
+        return 1
 
 
 if __name__ == "__main__":
