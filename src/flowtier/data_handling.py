@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
+from typing import NamedTuple
 
 import edt
 import igl
@@ -28,6 +29,30 @@ class AlgConfig:
     control_levels: int = 3
     iterations_per_level: int = 100
     verbose: bool = False
+
+
+class _ObjectiveEvaluation(NamedTuple):
+    cost: float
+    gradient: np.ndarray
+    weighted_elastic_energy: float
+    missed_inversion: bool
+
+    @property
+    def admissible(self) -> bool:
+        return bool(np.isfinite(self.cost) and np.all(np.isfinite(self.gradient)))
+
+
+class _LineSearchResult(NamedTuple):
+    parameters: np.ndarray
+    evaluation: _ObjectiveEvaluation
+    step: float
+    invalid_trials: int
+    accepted: bool
+    refine: bool
+
+    @property
+    def restricted(self) -> bool:
+        return self.invalid_trials >= 6 and (not self.accepted or self.step <= 1 / 64)
 
 
 @contextmanager
@@ -486,7 +511,6 @@ class DomainData:
         level._grid_shape = (self._grid_shape - 1) // factor + 1
         level._relative_tolerance = self._relative_tolerance
         level._verbose = getattr(self, "_verbose", False)
-        level._profile = getattr(self, "_profile", False)
         level._cross_section_scale = factor
         level._void_distance_field = np.ascontiguousarray(
             self._void_distance_field[::factor, ::factor, ::factor] / factor
@@ -513,7 +537,6 @@ class DomainData:
         previous_factor = None
         previous_control = None
         level: DomainData | None = None
-        beta = 1.0
 
         start = perf_counter()
         console.print("\n[bold]Segmentation[/bold]")
@@ -556,7 +579,6 @@ class DomainData:
                     basis,
                     distance_field,
                     self._mu,
-                    beta,
                     max_iterations=self._iterations_per_level,
                     initial_quadrature_order=quadrature_order,
                     translation_mm=translation_mm,
@@ -590,7 +612,6 @@ class DomainData:
         cross_section_distance_field: np.ndarray,
         shape: tuple[int, int, int],
         origin: tuple[int, int, int] = (0, 0, 0),
-        sigma_mm: float = 0.001,
         chunk_size: int = 1_000_000,
         compute_indices: bool = True,
         compute_distance_field: bool = True,
@@ -598,7 +619,7 @@ class DomainData:
         indicator_output: np.ndarray | None = None,
     ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         n_voxels = int(np.prod(shape))
-        sigma = max(1.0, sigma_mm / self._precision)
+        sigma = max(1.0, 0.001 / self._precision)
 
         closest = self._get_nearest_centerline_indices_in_region(shape, origin)
 
@@ -824,7 +845,7 @@ class DomainData:
 
     @staticmethod
     def _compute_neo_hookean_energy_and_gradient(
-        displacements: np.ndarray, control_spacing: np.ndarray, beta: float, quadrature_order: int = 5
+        displacements: np.ndarray, control_spacing: np.ndarray, quadrature_order: int = 5
     ) -> tuple[float, np.ndarray]:
         """Evaluate the domain-averaged elastic energy and its coefficient gradient."""
         n_cells = tuple(n - 3 for n in displacements.shape[:3])
@@ -853,8 +874,8 @@ class DomainData:
             return np.inf, np.full_like(displacements, np.nan)
 
         log_jacobian = np.log(jacobian)
-        energy = 0.5 * (np.sum(F * F, axis=(-2, -1)) - 3.0) - log_jacobian + 0.5 * beta * log_jacobian**2
-        P = F + ((beta * log_jacobian - 1.0) / jacobian)[..., None, None] * C
+        energy = 0.5 * (np.sum(F * F, axis=(-2, -1)) - 3.0) - log_jacobian + 0.5 * log_jacobian**2
+        P = F + ((log_jacobian - 1.0) / jacobian)[..., None, None] * C
         P *= weights[..., None, None]
 
         gradient = np.zeros_like(displacements)
@@ -955,23 +976,13 @@ class DomainData:
         cross_section_distance_field: np.ndarray,
     ) -> tuple[float, np.ndarray, bool]:
         """Evaluate registration cost in mm and its gradient with respect to voxel coefficients."""
-        start = perf_counter()
-
         self._ensure_displacement_region(displacements, cross_section_distance_field, basis)
-
-        region_time = perf_counter() - start
 
         assert self._interface_indicator is not None
 
         x_basis, y_basis, z_basis = basis
 
-        start = perf_counter()
-
         x_values, x_gradients = self._compute_bspline_x_contractions(displacements, *x_basis)
-
-        contraction_time = perf_counter() - start
-
-        start = perf_counter()
 
         cost, gradient, missed_inversion = _compute_registration_cost_and_gradient_kernel(
             x_values,
@@ -985,20 +996,6 @@ class DomainData:
             self._void_distance_field,
         )
 
-        kernel_time = perf_counter() - start
-
-        if getattr(self, "_profile", False):
-            console.print(
-                f"Registration timing: region={region_time:.3f}s, "
-                f"contraction={contraction_time:.3f}s, kernel={kernel_time:.3f}s"
-            )
-
-            console.print(
-                f"Cache: shape={self._interface_indicator.shape}, "
-                f"indicator={self._interface_indicator.nbytes / 1024**3:.3f} GiB, "
-                f"centerlines={self._nearest_centerline_indices.nbytes / 1024**3:.3f} GiB"
-            )
-
         return self._precision * cost, self._precision * gradient, missed_inversion
 
     def _compute_objective_and_gradient(
@@ -1008,45 +1005,99 @@ class DomainData:
         basis: tuple,
         cross_section_distance_field: np.ndarray,
         mu: float,
-        beta: float = 1.0,
         quadrature_order: int = 3,
-    ) -> tuple[float, np.ndarray, float, bool]:
+    ) -> _ObjectiveEvaluation:
         """Evaluate the regularised registration objective and its analytical gradient."""
-        start = perf_counter()
-
         elastic_energy, elastic_gradient = self._compute_neo_hookean_energy_and_gradient(
-            displacements, control_spacing, beta, quadrature_order
+            displacements, control_spacing, quadrature_order
         )
 
-        elastic_time = perf_counter() - start
-
         if not np.isfinite(elastic_energy):
-            if getattr(self, "_profile", False):
-                console.print(f"Timing: q={quadrature_order}, elastic={elastic_time:.3f}s, invalid elastic energy")
-            return np.inf, np.full_like(displacements, np.nan), np.inf, False
-
-        start = perf_counter()
+            return _ObjectiveEvaluation(np.inf, np.full_like(displacements, np.nan), np.inf, False)
 
         registration_cost, registration_gradient, missed_inversion = self._compute_registration_cost_and_gradient(
             displacements, basis, cross_section_distance_field
         )
 
-        registration_time = perf_counter() - start
-
-        if getattr(self, "_profile", False):
-            console.print(
-                f"Timing: q={quadrature_order}, elastic={elastic_time:.3f}s, registration={registration_time:.3f}s"
-            )
-
         if not np.isfinite(registration_cost):
-            return np.inf, np.full_like(displacements, np.nan), mu * elastic_energy, missed_inversion
+            return _ObjectiveEvaluation(
+                np.inf, np.full_like(displacements, np.nan), mu * elastic_energy, missed_inversion
+            )
 
         weighted_elastic_energy = mu * elastic_energy
 
         cost = registration_cost + weighted_elastic_energy
         gradient = registration_gradient + mu * elastic_gradient
 
-        return cost, gradient, weighted_elastic_energy, False
+        return _ObjectiveEvaluation(cost, gradient, weighted_elastic_energy, False)
+
+    def _recover_deformation(
+        self,
+        parameters: np.ndarray,
+        reference: np.ndarray,
+        objective: Callable[[np.ndarray], _ObjectiveEvaluation],
+    ) -> tuple[np.ndarray, _ObjectiveEvaluation]:
+        """Recover a sampled-admissible deformation while retaining as much correction as possible."""
+        self._log("Previous deformation inadmissible at current quadrature order; recovering.")
+        correction = parameters - reference
+        lower, upper = 0.0, 1.0
+
+        for rollback in range(1, 21):
+            fraction = 0.5**rollback
+            trial = reference + fraction * correction
+            result = objective(trial)
+            if result.admissible:
+                lower = fraction
+                break
+            upper = fraction
+        else:
+            trial = reference.copy()
+            result = objective(trial)
+            if not result.admissible:
+                raise UserError("Invalid reference deformation at current quadrature order.")
+
+        for _ in range(6):
+            fraction = 0.5 * (lower + upper)
+            candidate = reference + fraction * correction
+            evaluation = objective(candidate)
+            if evaluation.admissible:
+                lower = fraction
+                trial, result = candidate, evaluation
+            else:
+                upper = fraction
+
+        self._log(f"Retained deformation correction: {lower:.2%}")
+        return trial, result
+
+    @staticmethod
+    def _line_search(
+        parameters: np.ndarray,
+        current: _ObjectiveEvaluation,
+        direction: np.ndarray,
+        objective: Callable[[np.ndarray], _ObjectiveEvaluation],
+        quadrature_order: int,
+    ) -> _LineSearchResult:
+        """Backtrack until an admissible Armijo step is found or quadrature refinement is required."""
+        directional_derivative = np.dot(current.gradient, direction)
+        step = 1.0
+        invalid_trials = 0
+
+        for _ in range(20):
+            candidate = parameters + step * direction
+            evaluation = objective(candidate)
+            if evaluation.missed_inversion and quadrature_order < 5:
+                return _LineSearchResult(candidate, evaluation, step, invalid_trials, False, True)
+
+            if not evaluation.admissible:
+                invalid_trials += 1
+            elif evaluation.cost < current.cost and (
+                evaluation.cost <= current.cost + 1e-4 * step * directional_derivative
+            ):
+                return _LineSearchResult(candidate, evaluation, step, invalid_trials, True, False)
+
+            step *= 0.5
+
+        return _LineSearchResult(parameters, current, step, invalid_trials, False, False)
 
     def _optimise_displacement(
         self,
@@ -1055,7 +1106,6 @@ class DomainData:
         basis: tuple,
         cross_section_distance_field: np.ndarray,
         mu: float,
-        beta: float = 1.0,
         max_iterations: int = 100,
         initial_quadrature_order: int = 1,
         translation_mm: np.ndarray | None = None,
@@ -1068,121 +1118,63 @@ class DomainData:
         reference = reference.ravel()
 
         quadrature_order = initial_quadrature_order
-        maximum_quadrature_order = 5
-        max_history = 10
-        initial_increment = 0.01
-        max_line_search_iterations = 20
-        relative_tolerance_patience = 3
-
-        gradient_tolerance = 1e-6
-        curvature_tolerance = 1e-10
-        armijo_coefficient = 1e-4
-        reduction_factor = 0.5
-
         history: list[tuple[np.ndarray, np.ndarray, float]] = []
-        evaluations = 0
-        iterations = 0
-        small_reductions = 0
+        evaluations = iterations = small_reductions = 0
 
-        def objective(parameters: np.ndarray) -> tuple[float, np.ndarray, float, bool]:
+        def objective(parameters: np.ndarray) -> _ObjectiveEvaluation:
             nonlocal evaluations
-
             evaluations += 1
-            cost, gradient, weighted_elastic_energy, missed_inversion = self._compute_objective_and_gradient(
+            cost, gradient, energy, missed_inversion = self._compute_objective_and_gradient(
                 parameters.reshape(control_shape) / self._precision,
                 control_spacing,
                 basis,
                 cross_section_distance_field,
                 mu,
-                beta,
                 quadrature_order,
             )
+            return _ObjectiveEvaluation(cost, gradient.ravel() / self._precision, energy, missed_inversion)
 
-            return cost, gradient.ravel() / self._precision, weighted_elastic_energy, missed_inversion
-
-        def is_admissible(cost: float, gradient: np.ndarray) -> bool:
-            return bool(np.isfinite(cost) and np.all(np.isfinite(gradient)))
-
-        def refine_quadrature(new_order: int) -> tuple[np.ndarray, float, np.ndarray, float]:
+        def refine_quadrature(new_order: int) -> tuple[np.ndarray, _ObjectiveEvaluation]:
             nonlocal quadrature_order, small_reductions
-
             quadrature_order = new_order
             history.clear()
             small_reductions = 0
 
             trial = parameters.copy()
-            correction = trial - reference
-            new_cost, new_gradient, new_elastic_energy, _ = objective(trial)
+            result = objective(trial)
+            if not result.admissible:
+                trial, result = self._recover_deformation(trial, reference, objective)
 
-            if not is_admissible(new_cost, new_gradient):
-                self._log("Previous deformation inadmissible at current quadrature order; recovering.")
-                upper = 1.0
-                lower = 0.0
+            self._log(f"Quadrature order {quadrature_order}: J={result.cost:.8f}")
+            return trial, result
 
-                for rollback in range(1, max_line_search_iterations + 1):
-                    fraction = reduction_factor**rollback
-                    candidate = reference + fraction * correction
-                    result = objective(candidate)
-                    if is_admissible(result[0], result[1]):
-                        lower = fraction
-                        trial = candidate
-                        new_cost, new_gradient, new_elastic_energy, _ = result
-                        break
-                    upper = fraction
-                else:
-                    trial = reference.copy()
-                    new_cost, new_gradient, new_elastic_energy, _ = objective(trial)
-                    if not is_admissible(new_cost, new_gradient):
-                        raise UserError("Invalid reference deformation at current quadrature order.")
-
-                for _ in range(6):
-                    fraction = 0.5 * (lower + upper)
-                    candidate = reference + fraction * correction
-                    result = objective(candidate)
-                    if is_admissible(result[0], result[1]):
-                        lower = fraction
-                        trial = candidate
-                        new_cost, new_gradient, new_elastic_energy, _ = result
-                    else:
-                        upper = fraction
-
-                self._log(f"Retained deformation correction: {lower:.2%}")
-
-            self._log(f"Quadrature order {quadrature_order}: J={new_cost:.8f}")
-
-            return trial, new_cost, new_gradient, new_elastic_energy
-
-        cost, gradient, weighted_elastic_energy, missed_inversion = objective(parameters)
-
-        while missed_inversion and quadrature_order < maximum_quadrature_order:
+        current = objective(parameters)
+        while current.missed_inversion and quadrature_order < 5:
             quadrature_order += 1
-            cost, gradient, weighted_elastic_energy, missed_inversion = objective(parameters)
+            current = objective(parameters)
 
-        if not is_admissible(cost, gradient):
-            parameters, cost, gradient, weighted_elastic_energy = refine_quadrature(quadrature_order)
+        if not current.admissible:
+            parameters, current = refine_quadrature(quadrature_order)
 
-        self._log(f"Quadrature order {quadrature_order}: initial objective={cost:.8f}")
+        self._log(f"Quadrature order {quadrature_order}: initial objective={current.cost:.8f}")
         termination = "maximum_iterations"
 
         while True:
-            gradient_norm = np.linalg.norm(gradient, ord=np.inf)
-            if gradient_norm <= gradient_tolerance:
+            gradient = current.gradient
+            if np.linalg.norm(gradient, ord=np.inf) <= 1e-6:
                 termination = "gradient_converged"
                 break
-            if small_reductions >= relative_tolerance_patience:
+            if small_reductions >= 3:
                 termination = "relative_converged"
                 break
             if iterations >= max_iterations:
                 break
 
-            accepted = False
-            refine = False
+            result = _LineSearchResult(parameters, current, 0.0, 0, False, False)
             invalid_trials = 0
-            restricted = False
             fallback = None
 
             for attempt in range(2):
-                accepted = False
                 if attempt == 1:
                     history.clear()
                     self._log("Resetting L-BFGS history; retrying with steepest descent.")
@@ -1194,121 +1186,93 @@ class DomainData:
 
                 direction_norm = np.linalg.norm(direction, ord=np.inf)
                 if not np.isfinite(direction_norm) or direction_norm <= 0.0:
+                    result = _LineSearchResult(parameters, current, 0.0, 0, False, False)
                     break
 
                 using_history = bool(history)
                 if not using_history:
-                    direction *= initial_increment / direction_norm
+                    direction *= 0.01 / direction_norm
 
-                directional_derivative = np.dot(gradient, direction)
-                step = 1.0
-                attempt_invalid = 0
-
-                for _ in range(max_line_search_iterations):
-                    candidate = parameters + step * direction
-                    candidate_cost, candidate_gradient, candidate_weighted_elastic_energy, missed_inversion = objective(
-                        candidate
-                    )
-
-                    if missed_inversion and quadrature_order < maximum_quadrature_order:
-                        refine = True
-                        break
-
-                    if not is_admissible(candidate_cost, candidate_gradient):
-                        invalid_trials += 1
-                        attempt_invalid += 1
-                        step *= reduction_factor
-                        continue
-
-                    if candidate_cost < cost and (
-                        candidate_cost <= cost + armijo_coefficient * step * directional_derivative
-                    ):
-                        accepted = True
-                        break
-
-                    step *= reduction_factor
-
-                if refine:
+                result = self._line_search(parameters, current, direction, objective, quadrature_order)
+                invalid_trials += result.invalid_trials
+                if result.refine:
                     break
-
-                restricted = attempt_invalid >= 6 and (not accepted or step <= 1 / 64)
-                if accepted:
-                    if not restricted or not using_history or attempt == 1:
+                if result.accepted:
+                    if not result.restricted or not using_history or attempt == 1:
                         break
-                    fallback = (candidate, candidate_cost, candidate_gradient, candidate_weighted_elastic_energy, step)
+                    fallback = result
                 if not using_history:
                     break
 
             if invalid_trials:
                 self._log(f"Rejected invalid trials: {invalid_trials}")
 
-            if refine:
+            if result.refine:
                 self._log("Interface Jacobian violation missed by Gauss points; increasing quadrature order.")
-                parameters, cost, gradient, weighted_elastic_energy = refine_quadrature(quadrature_order + 1)
+                parameters, current = refine_quadrature(quadrature_order + 1)
                 continue
 
-            if fallback is not None and (not accepted or (restricted and fallback[1] < candidate_cost)):
-                candidate, candidate_cost, candidate_gradient, candidate_weighted_elastic_energy, step = fallback
-                accepted = True
-                restricted = True
+            if fallback is not None and (
+                not result.accepted or (result.restricted and fallback.evaluation.cost < result.evaluation.cost)
+            ):
+                result = fallback
 
-            if not accepted:
+            if not result.accepted:
                 termination = "jacobian_stagnation" if invalid_trials else "line_search_failed"
                 break
 
-            s = candidate - parameters
-            y = candidate_gradient - gradient
+            candidate = result.evaluation
+            s = result.parameters - parameters
+            y = candidate.gradient - gradient
             curvature = np.dot(s, y)
-            curvature_threshold = curvature_tolerance * np.linalg.norm(s) * np.linalg.norm(y)
+            curvature_threshold = 1e-10 * np.linalg.norm(s) * np.linalg.norm(y)
 
-            if not restricted and np.isfinite(curvature) and curvature > curvature_threshold and curvature > 0.0:
-                if len(history) == max_history:
+            if not result.restricted and np.isfinite(curvature) and curvature > curvature_threshold and curvature > 0.0:
+                if len(history) == 10:
                     history.pop(0)
                 history.append((s, y, 1.0 / curvature))
 
-            relative_reduction = (cost - candidate_cost) / max(abs(cost), np.finfo(np.float64).eps)
-            if restricted:
+            relative_reduction = (current.cost - candidate.cost) / max(abs(current.cost), np.finfo(np.float64).eps)
+            if result.restricted:
                 small_reductions = 0
                 history.clear()
             else:
                 small_reductions = small_reductions + 1 if relative_reduction <= self._relative_tolerance else 0
 
-            parameters = candidate
-            cost = candidate_cost
-            gradient = candidate_gradient
-            weighted_elastic_energy = candidate_weighted_elastic_energy
+            parameters, current = result.parameters, candidate
             iterations += 1
 
-            self._log(
-                f"Iteration {iterations}: q={quadrature_order}, J={cost:.8f}, "
-                f"J_V={cost - weighted_elastic_energy:.8f}, "
-                f"muR={weighted_elastic_energy:.8f}, |g|_inf={np.linalg.norm(gradient, ord=np.inf):.8e}, "
-                f"|dU|_inf={np.linalg.norm(s, ord=np.inf):.6f} mm, step={step:.6f}, "
-                f"reduction={relative_reduction:.5%}"
-            )
+            if getattr(self, "_verbose", False):
+                self._log(
+                    f"Iteration {iterations}: q={quadrature_order}, J={current.cost:.8f}, "
+                    f"J_V={current.cost - current.weighted_elastic_energy:.8f}, "
+                    f"muR={current.weighted_elastic_energy:.8f}, "
+                    f"|g|_inf={np.linalg.norm(current.gradient, ord=np.inf):.8e}, "
+                    f"|dU|_inf={np.linalg.norm(s, ord=np.inf):.6f} mm, step={result.step:.6f}, "
+                    f"reduction={relative_reduction:.5%}"
+                )
 
-            if restricted and relative_reduction <= self._relative_tolerance:
+            if result.restricted and relative_reduction <= self._relative_tolerance:
                 termination = "jacobian_stagnation"
                 break
 
-        if not is_admissible(cost, gradient):
+        if not current.admissible:
             raise UserError("Invalid final deformation.")
 
         self._last_termination = termination
-
         self._log(
             f"Termination: {termination.replace('_', ' ')}\n"
             f"Accepted iterations: {iterations}\n"
             f"Objective evaluations: {evaluations}\n"
-            f"Registration cost: {cost - weighted_elastic_energy:.8f} mm\n"
-            f"Weighted elastic energy: {weighted_elastic_energy:.8f} mm\n"
-            f"Final objective: {cost:.8f} mm\n"
-            f"Final gradient infinity norm: {np.linalg.norm(gradient, ord=np.inf):.8e}\n"
+            f"Registration cost: {current.cost - current.weighted_elastic_energy:.8f} mm\n"
+            f"Weighted elastic energy: {current.weighted_elastic_energy:.8f} mm\n"
+            f"Final objective: {current.cost:.8f} mm\n"
+            f"Final gradient infinity norm: {np.linalg.norm(current.gradient, ord=np.inf):.8e}\n"
             f"Final quadrature order: {quadrature_order}\n"
             "Sampled Jacobian checks: Passed"
         )
 
-        return parameters.reshape(control_shape).copy(), cost, quadrature_order
+        return parameters.reshape(control_shape).copy(), current.cost, quadrature_order
 
     @staticmethod
     def _compute_lbfgs_direction(
