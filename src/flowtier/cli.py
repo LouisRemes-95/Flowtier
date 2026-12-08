@@ -96,6 +96,27 @@ def build_parser() -> RichArgumentParser:
         default=1e-4,
         help="Relative objective reduction tolerance (1e-4 corresponds to 0.01%)",
     )
+    parser.add_argument(
+        "-vl",
+        "--voxel-levels",
+        type=int,
+        default=3,
+        help="Number of voxel registration resolution levels",
+    )
+    parser.add_argument(
+        "-cl",
+        "--control-levels",
+        type=int,
+        default=3,
+        help="Number of B-spline control grid refinement levels",
+    )
+    parser.add_argument(
+        "-il",
+        "--iterations-per-level",
+        type=int,
+        default=100,
+        help="Maximum number of local optimisation iterations per level",
+    )
 
     return parser
 
@@ -154,6 +175,9 @@ def main() -> int:
             build_direction=np.array(args.build_direction),
             control_spacing=args.control_spacing,
             optimisation_relative_tolerance=args.optimisation_relative_tolerance,
+            voxel_levels=args.voxel_levels,
+            control_levels=args.control_levels,
+            iterations_per_level=args.iterations_per_level,
         )
 
         return run_flowtier_studio(app_config, alg_config)

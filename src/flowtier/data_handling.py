@@ -22,6 +22,9 @@ class AlgConfig:
     build_direction: np.ndarray
     control_spacing: float = 0.05
     optimisation_relative_tolerance: float = 1e-4
+    voxel_levels: int = 3
+    control_levels: int = 3
+    iterations_per_level: int = 100
 
 
 class DomainData:
@@ -42,6 +45,15 @@ class DomainData:
         ):
             raise UserError("Relative tolerance must be finite and in [0, 1).")
         self._relative_tolerance = alg_config.optimisation_relative_tolerance
+
+        for value in (alg_config.voxel_levels, alg_config.control_levels, alg_config.iterations_per_level):
+            if not isinstance(value, int) or value < 1:
+                raise UserError("Optimisation levels and iteration limits must be positive integers.")
+
+        self._voxel_levels = alg_config.voxel_levels
+        self._control_levels = alg_config.control_levels
+        self._iterations_per_level = alg_config.iterations_per_level
+        self._cross_section_scale = 1
 
         self._set_build_direction(alg_config.build_direction)
         self._set_and_adjust_boundaries(surface_path)
@@ -421,9 +433,7 @@ class DomainData:
     def update_segmentation(self) -> None:
         self.apply_segmentation(self.compute_segmentation(self.cross_section.copy()))
 
-    def compute_segmentation(self, cross_section: np.ndarray) -> np.ndarray:
-        cross_section_distance_field = self._compute_cross_section_distance_field(cross_section)
-
+    def _prepare_interface_indicator(self, cross_section: np.ndarray, distance_field: np.ndarray) -> None:
         if self._interface_indicator is None:
             self._interface_indicator = np.empty(tuple(self._grid_shape + 2), dtype=np.uint8)
 
@@ -432,9 +442,9 @@ class DomainData:
 
             with timed("Reference interface indicator"):
                 self._compute_interface_fields(
-                    cross_section_distance_field,
-                    shape=self._interface_indicator.shape,
-                    origin=tuple(self._interface_origin),
+                    distance_field,
+                    self._interface_indicator.shape,
+                    tuple(self._interface_origin),
                     compute_indices=False,
                     compute_distance_field=False,
                     indicator_output=self._interface_indicator,
@@ -442,39 +452,98 @@ class DomainData:
 
             self._indicator_cross_section = cross_section.copy()
 
-        with timed("Global translation optimisation"):
-            translation, cost = self._optimise_translation(cross_section_distance_field)
+    def _make_registration_level(self, factor: int) -> "DomainData":
+        """Create an isolated registration context without rebuilding the CT geometry."""
+        if factor == 1:
+            return self
 
-        if not np.isfinite(cost):
-            raise UserError("No finite global translation objective found.")
+        level = object.__new__(DomainData)
+        level._precision = self._precision * factor
+        level._grid_shape = (self._grid_shape - 1) // factor + 1
+        level._relative_tolerance = self._relative_tolerance
+        level._cross_section_scale = factor
+        level._void_distance_field = np.ascontiguousarray(
+            self._void_distance_field[::factor, ::factor, ::factor] / factor
+        )
+        level._affine_projection_coefficients = self._affine_projection_coefficients.copy()
+        level._affine_projection_coefficients[:, (0, 4)] /= factor
+        level._translation = np.rint(self._translation / factor).astype(int)
+        level._build_nearest_centerline_indices()
+        return level
 
-        self._translation = translation
+    def compute_segmentation(self, cross_section: np.ndarray) -> np.ndarray:
+        distance_field = self._compute_cross_section_distance_field(cross_section)
+        domain_size = (self._grid_shape - 1) * self._precision
+        if np.any(domain_size <= 0):
+            raise UserError("The displacement control grid requires a three-dimensional domain.")
 
-        console.print(f"Optimal translation: {translation}, cost={cost:.8f}")
-
-        displacements, control_spacing = self._build_displacement_control_grid(target_spacing=self._control_spacing)
-        basis = self._precompute_bspline_basis(self._grid_shape, displacements.shape[:3], control_spacing)
-
+        schedule = _multilevel_schedule(self._voxel_levels, self._control_levels, self._grid_shape)
+        n_cells = np.ceil(domain_size / (self._control_spacing * 2 ** (self._control_levels - 1))).astype(int)
+        physical_spacing = domain_size / n_cells
+        displacements = None
+        translation_mm = None
+        quadrature_order = 1
+        previous_factor = None
+        previous_control = None
+        level = None
         mu = 0.1
         beta = 1.0
 
-        with timed("Local deformation optimisation"):
-            optimised_displacements, objective = self._optimise_displacement(
-                displacements, control_spacing, basis, cross_section_distance_field, mu, beta
-            )
+        with timed("Multilevel optimisation"):
+            for index, (factor, control) in enumerate(schedule, 1):
+                console.print(
+                    f"Level {index}/{len(schedule)}: precision={self._precision * factor:.6f} mm, "
+                    f"control target={self._control_spacing * 2**control:.6f} mm"
+                )
 
-        displacement_correction = optimised_displacements - displacements
-        correction_norms = np.linalg.norm(displacement_correction, axis=-1)
+                if factor != previous_factor:
+                    level = None
+                    level = self._make_registration_level(factor)
+                    level._prepare_interface_indicator(cross_section, distance_field)
 
+                if displacements is None:
+                    with timed("Global translation optimisation"):
+                        translation, cost = level._optimise_translation(distance_field)
+                    if not np.isfinite(cost):
+                        raise UserError("No finite global translation objective found.")
+                    translation_mm = translation * level._precision
+                    console.print(f"Optimal translation: {translation_mm} mm, cost={cost:.8f}")
+                    displacements = np.empty((*tuple(n_cells + 3), 3), dtype=np.float64)
+                    displacements[:] = translation_mm
+                elif control != previous_control:
+                    displacements = _refine_displacement_grid(displacements)
+                    n_cells *= 2
+                    physical_spacing = domain_size / n_cells
+
+                control_spacing = physical_spacing / level._precision
+                basis = self._precompute_bspline_basis(level._grid_shape, displacements.shape[:3], control_spacing)
+                console.print(f"Control grid: {displacements.shape[:3]}, spacing={physical_spacing} mm")
+
+                with timed(f"Local deformation optimisation (level {index})"):
+                    displacements, objective, quadrature_order = level._optimise_displacement(
+                        displacements,
+                        control_spacing,
+                        basis,
+                        distance_field,
+                        mu,
+                        beta,
+                        max_iterations=self._iterations_per_level,
+                        initial_quadrature_order=quadrature_order,
+                        translation_mm=translation_mm,
+                    )
+
+                previous_factor = factor
+                previous_control = control
+
+        assert level is self and displacements is not None and translation_mm is not None
+        self._translation = np.rint(translation_mm / self._precision).astype(int)
+        correction_norms = np.linalg.norm(displacements - translation_mm, axis=-1)
         console.print(f"Optimal objective: {objective:.8f} mm")
-        console.print(f"Objective reduction: {cost - objective:.8f} mm")
-        console.print(f"Mean displacement correction: {self._precision * np.mean(correction_norms):.6f} mm")
-        console.print(f"Maximum displacement correction: {self._precision * np.max(correction_norms):.6f} mm")
+        console.print(f"Mean control coefficient correction: {np.mean(correction_norms):.6f} mm")
+        console.print(f"Maximum control coefficient correction: {np.max(correction_norms):.6f} mm")
 
         with timed("Deformed labelled voxelisation"):
-            labels = self._compute_deformed_labeled_voxelisation(
-                optimised_displacements, basis, cross_section_distance_field
-            )
+            labels = self._compute_deformed_labeled_voxelisation(displacements / self._precision, basis, distance_field)
 
         return labels
 
@@ -516,6 +585,7 @@ class DomainData:
                 interface_indicator,
                 sigma,
                 *origin,
+                self._cross_section_scale,
             )
 
         return nearest_sweep_indices, interface_distance_field, interface_indicator
@@ -624,6 +694,9 @@ class DomainData:
 
         assert self._interface_indicator is not None
 
+        self._interface_indicator, self._interface_origin = self._ensure_translation_region(
+            translation, self._interface_indicator, self._interface_origin, cross_section_distance_field
+        )
         cost = self._compute_translation_cost(translation, self._interface_indicator, self._interface_origin)
 
         console.print(f"Initial translation: {translation}, cost={cost:.8f}")
@@ -959,20 +1032,24 @@ class DomainData:
         mu: float,
         beta: float = 1.0,
         max_iterations: int = 100,
-    ) -> tuple[np.ndarray, float]:
+        initial_quadrature_order: int = 1,
+        translation_mm: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, float, int]:
         """Minimise the regularised objective with adaptive Gaussian quadrature."""
         control_shape = displacements.shape
-        reference = displacements.ravel().copy()
-        parameters = reference.copy()
+        parameters = displacements.ravel().copy()
+        reference = np.empty_like(displacements)
+        reference[:] = self._translation * self._precision if translation_mm is None else translation_mm
+        reference = reference.ravel()
 
-        quadrature_order = 1
+        quadrature_order = initial_quadrature_order
         maximum_quadrature_order = 5
         max_history = 10
-        initial_increment = 0.01 / self._precision
+        initial_increment = 0.01
         max_line_search_iterations = 20
         relative_tolerance_patience = 3
 
-        gradient_tolerance = 1e-6 * self._precision
+        gradient_tolerance = 1e-6
         curvature_tolerance = 1e-10
         armijo_coefficient = 1e-4
         reduction_factor = 0.5
@@ -987,7 +1064,7 @@ class DomainData:
 
             evaluations += 1
             cost, gradient, weighted_elastic_energy, missed_inversion = self._compute_objective_and_gradient(
-                parameters.reshape(control_shape),
+                parameters.reshape(control_shape) / self._precision,
                 control_spacing,
                 basis,
                 cross_section_distance_field,
@@ -996,7 +1073,7 @@ class DomainData:
                 quadrature_order,
             )
 
-            return cost, gradient.ravel(), weighted_elastic_energy, missed_inversion
+            return cost, gradient.ravel() / self._precision, weighted_elastic_energy, missed_inversion
 
         def is_admissible(cost: float, gradient: np.ndarray) -> bool:
             return bool(np.isfinite(cost) and np.all(np.isfinite(gradient)))
@@ -1037,10 +1114,14 @@ class DomainData:
 
             return trial, new_cost, new_gradient, new_elastic_energy
 
-        cost, gradient, weighted_elastic_energy, _ = objective(parameters)
+        cost, gradient, weighted_elastic_energy, missed_inversion = objective(parameters)
+
+        while missed_inversion and quadrature_order < maximum_quadrature_order:
+            quadrature_order += 1
+            cost, gradient, weighted_elastic_energy, missed_inversion = objective(parameters)
 
         if not is_admissible(cost, gradient):
-            raise UserError("Invalid initial deformation.")
+            parameters, cost, gradient, weighted_elastic_energy = refine_quadrature(quadrature_order)
 
         console.print(
             f"Quadrature order {quadrature_order}: initial objective={cost:.8f}, |g|={np.linalg.norm(gradient):.8f}"
@@ -1161,7 +1242,7 @@ class DomainData:
             console.print(
                 f"Iteration {iterations}: q={quadrature_order}, J={cost:.8f}, J_V={registration_cost:.8f}, "
                 f"muR={weighted_elastic_energy:.8f}, |g|={np.linalg.norm(gradient):.8f}, "
-                f"|dU|_inf={np.linalg.norm(s, ord=np.inf):.4f}, step={step:.6f}, "
+                f"|dU|_inf={np.linalg.norm(s, ord=np.inf):.6f} mm, step={step:.6f}, "
                 f"reduction={relative_reduction:.5%}"
             )
 
@@ -1171,7 +1252,7 @@ class DomainData:
         )
         console.print(f"Final gradient infinity norm: {np.linalg.norm(gradient, ord=np.inf):.8e}")
 
-        return parameters.reshape(control_shape).copy(), cost
+        return parameters.reshape(control_shape).copy(), cost, quadrature_order
 
     @staticmethod
     def _compute_lbfgs_direction(
@@ -1358,6 +1439,34 @@ class DomainData:
         _build_candidate_faces_kernel(binary, indices, offsets, voxel_size, _CORNERS, vertices, faces)
 
         return PolyData(vertices, faces.ravel())
+
+
+def _multilevel_schedule(voxel_levels: int, control_levels: int, grid_shape: np.ndarray) -> list[tuple[int, int]]:
+    """Alternate control-grid and voxel-grid refinement, ending at full resolution."""
+    factor = 2 ** (voxel_levels - 1)
+    while factor > 1 and np.any((grid_shape - 1) // factor < 1):
+        factor //= 2
+    control = control_levels - 1
+    schedule = [(factor, control)]
+    while factor > 1 or control > 0:
+        if control > 0:
+            control -= 1
+            schedule.append((factor, control))
+        if factor > 1:
+            factor //= 2
+            schedule.append((factor, control))
+    return schedule
+
+
+def _refine_displacement_grid(displacements: np.ndarray) -> np.ndarray:
+    """Exactly subdivide a uniform cubic B-spline with one exterior control layer."""
+    for axis in range(3):
+        values = np.moveaxis(displacements, axis, 0)
+        refined = np.empty((2 * values.shape[0] - 3, *values.shape[1:]), dtype=values.dtype)
+        refined[::2] = 0.5 * (values[:-1] + values[1:])
+        refined[1::2] = 0.125 * (values[:-2] + 6.0 * values[1:-1] + values[2:])
+        displacements = np.moveaxis(refined, 0, axis)
+    return np.ascontiguousarray(displacements)
 
 
 @lru_cache(maxsize=8)
@@ -1578,6 +1687,7 @@ def _compute_interface_fields_kernel(
     origin_x: int,
     origin_y: int,
     origin_z: int,
+    cross_section_scale: int = 1,
 ) -> None:
     _, ny, nz, n_closest = closest_lines.shape
 
@@ -1604,7 +1714,8 @@ def _compute_interface_fields_kernel(
             u = a0 + ax * x + ay * y + az * z
             v = b0 + bx * x + by * y + bz * z
 
-            distance = _bilinear_interpolate(distance_field, u, v)
+            distance = _bilinear_interpolate(distance_field, u * cross_section_scale, v * cross_section_scale)
+            distance /= cross_section_scale
 
             if distance < minimum:
                 second_minimum = minimum
