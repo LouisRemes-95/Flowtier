@@ -29,6 +29,7 @@ class AlgConfig:
     control_levels: int = 3
     iterations_per_level: int = 100
     verbose: bool = False
+    max_labels: int | None = None
 
 
 class _ObjectiveEvaluation(NamedTuple):
@@ -94,6 +95,13 @@ class DomainData:
         self._control_levels = alg_config.control_levels
         self._iterations_per_level = alg_config.iterations_per_level
         self._verbose = alg_config.verbose
+
+        max_labels = alg_config.max_labels
+        if max_labels is not None and (
+            isinstance(max_labels, bool) or not isinstance(max_labels, int) or max_labels < 1
+        ):
+            raise UserError("Maximum number of labels must be a positive integer or None.")
+        self._max_labels = max_labels
         self._cross_section_scale = 1
 
         self._set_build_direction(alg_config.build_direction)
@@ -603,9 +611,41 @@ class DomainData:
         with _segmentation_status("Computing labelled voxelisation", "Labelled voxelisation computed"):
             labels = self._compute_deformed_labeled_voxelisation(displacements / self._precision, basis, distance_field)
 
+        if self._max_labels is not None:
+            self._limit_labels(labels)
+
         console.print(f"[green]✔[/green] Segmentation completed ({perf_counter() - start:.3f} s)")
 
         return labels
+
+    def _limit_labels(self, labels: np.ndarray) -> None:
+        """Keep the largest filament labels and propagate them through discarded solid voxels."""
+        counts = _count_labels(labels.ravel(), len(self._affine_projection_coefficients) + 1)
+        present = np.flatnonzero(counts[1:]) + 1
+        if len(present) <= self._max_labels:
+            return
+
+        order = np.lexsort((present, -counts[present]))
+        discarded = present[order[self._max_labels :]]
+        remove = np.zeros(len(counts), dtype=np.bool_)
+        remove[discarded] = True
+        n_removed = int(counts[discarded].sum())
+
+        start = perf_counter()
+        with console.status("Reclassifying excess filament labels...", spinner="dots"):
+            assigned = _reclassify_labels(labels, remove, n_removed)
+
+        if assigned != n_removed:
+            raise UserError(
+                f"Cannot reduce the voxelisation to {self._max_labels} filament labels without crossing voids: "
+                f"{n_removed - assigned:,} discarded voxels cannot reach a retained label. "
+                "Increase the maximum number of labels or disable the limit."
+            )
+
+        console.print(
+            f"  [yellow]⚠ Reclassified {n_removed:,} voxels from {len(discarded)} excess filament labels "
+            f"({len(present)} → {self._max_labels} labels, {perf_counter() - start:.3f} s).[/yellow]"
+        )
 
     def _compute_interface_fields(
         self,
@@ -2271,6 +2311,69 @@ _CORNERS = np.array(
     ],
     dtype=np.int8,
 )
+
+
+@njit(cache=True)
+def _count_labels(labels, n_labels):
+    counts = np.zeros(n_labels, dtype=np.int64)
+    for label in labels:
+        counts[label] += 1
+    return counts
+
+
+@njit(inline="always")
+def _face_neighbours(index, nx, ny, nz):
+    stride = ny * nz
+    i = index // stride
+    j = (index // nz) % ny
+    k = index % nz
+    return (
+        index - stride if i > 0 else -1,
+        index + stride if i + 1 < nx else -1,
+        index - nz if j > 0 else -1,
+        index + nz if j + 1 < ny else -1,
+        index - 1 if k > 0 else -1,
+        index + 1 if k + 1 < nz else -1,
+    )
+
+
+@njit(cache=True)
+def _reclassify_labels(labels, remove, n_removed):
+    """Propagate retained labels by shortest six-connected solid-voxel distance, in place."""
+    nx, ny, nz = labels.shape
+    flat = labels.ravel()
+    queue = np.empty(n_removed, dtype=np.int64)
+    seed_labels = np.empty(n_removed, dtype=np.uint32)
+    tail = 0
+
+    for index in range(flat.size):
+        if not remove[flat[index]]:
+            continue
+        for neighbour in _face_neighbours(index, nx, ny, nz):
+            if neighbour < 0:
+                continue
+            label = flat[neighbour]
+            if label != 0 and not remove[label]:
+                queue[tail] = index
+                seed_labels[tail] = label
+                tail += 1
+                break
+
+    for head in range(tail):
+        flat[queue[head]] = seed_labels[head]
+
+    head = 0
+    while head < tail:
+        index = queue[head]
+        label = flat[index]
+        head += 1
+        for neighbour in _face_neighbours(index, nx, ny, nz):
+            if neighbour >= 0 and remove[flat[neighbour]]:
+                flat[neighbour] = label
+                queue[tail] = neighbour
+                tail += 1
+
+    return tail
 
 
 @njit(inline="always")

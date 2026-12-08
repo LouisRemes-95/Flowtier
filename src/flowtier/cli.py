@@ -127,6 +127,13 @@ def build_parser() -> RichArgumentParser:
         default=1e-4,
         help="Relative objective reduction tolerance (default: %(default)s)",
     )
+    algorithm_group.add_argument(
+        "-ml",
+        "--max-labels",
+        type=int,
+        default=None,
+        help="Maximum number of filament labels; reclassify excess labels if necessary",
+    )
 
     execution_group = parser.add_argument_group("Execution options")
 
@@ -216,6 +223,7 @@ def main() -> int:
             control_levels=args.control_levels,
             iterations_per_level=args.iterations_per_level,
             verbose=args.verbose,
+            max_labels=args.max_labels,
         )
 
         return run_flowtier_studio(app_config, alg_config)
