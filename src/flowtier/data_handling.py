@@ -312,6 +312,9 @@ class DomainData:
         self._cross_section[n, n] = True
 
     def set_cross_section(self, cross_section: np.ndarray) -> None:
+        if cross_section.ndim != 2 or cross_section.size == 0:
+            raise UserError(f"Expected a nonempty two-dimensional cross-section, got {cross_section.shape}.")
+
         slices = tuple(
             slice(max(0, (s - t) // 2), max(0, (s - t) // 2) + min(s, t))
             for s, t in zip(cross_section.shape, self._cross_section.shape, strict=True)
@@ -351,11 +354,11 @@ class DomainData:
 
             center_lines = data[data.files[0]].astype(np.float32)
 
-        if center_lines.shape[0] == 0:
-            raise UserError("At least one centerline is required.")
-
         if center_lines.ndim != 3 or center_lines.shape[1:] != (2, 3):
             raise UserError(f"Expected an (N, 2, 3) array, got {center_lines.shape}.")
+
+        if center_lines.shape[0] == 0:
+            raise UserError("At least one centerline is required.")
 
         self._center_lines = center_lines.copy()
         center_lines = (center_lines - self.boundaries[0]) / self._precision
@@ -370,7 +373,7 @@ class DomainData:
         norms = np.linalg.norm(directions, axis=1)
 
         if not np.all(np.isfinite(norms)) or np.any(norms <= np.finfo(np.float32).eps):
-            raise ValueError("Centerlines must have finite, distinct endpoints.")
+            raise UserError("Centerlines must have finite, distinct endpoints.")
 
         directions /= norms[:, None]
 
@@ -396,7 +399,7 @@ class DomainData:
         norms = np.linalg.norm(ey, axis=1)
 
         if np.any(norms < 1e-3):
-            raise ValueError("A centerline direction is too close to the vertical vector.")
+            raise UserError("A centerline direction is too close to the build direction.")
 
         ey /= norms[:, None]
 
