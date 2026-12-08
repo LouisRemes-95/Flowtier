@@ -93,6 +93,13 @@ def build_parser() -> RichArgumentParser:
         help=r"Target spacing of the finest B-spline control grid in \[mm]",
     )
     algorithm_group.add_argument(
+        "-mu",
+        "--mu",
+        type=float,
+        default=0.1,
+        help="Elastic regularisation coefficient (default: %(default)s)",
+    )
+    algorithm_group.add_argument(
         "-vl",
         "--voxel-levels",
         type=int,
@@ -203,6 +210,7 @@ def main() -> int:
             precision=args.precision,
             build_direction=np.array(args.build_direction),
             control_spacing=args.control_spacing,
+            mu=args.mu,
             optimisation_relative_tolerance=args.optimisation_relative_tolerance,
             voxel_levels=args.voxel_levels,
             control_levels=args.control_levels,

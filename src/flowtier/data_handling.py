@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -21,7 +21,8 @@ from flowtier.common import UserError, console
 class AlgConfig:
     precision: float
     build_direction: np.ndarray
-    control_spacing: float = 0.05
+    control_spacing: float
+    mu: float = 0.1
     optimisation_relative_tolerance: float = 1e-4
     voxel_levels: int = 3
     control_levels: int = 3
@@ -30,7 +31,7 @@ class AlgConfig:
 
 
 @contextmanager
-def _segmentation_status(message: str, completed: str):
+def _segmentation_status(message: str, completed: str) -> Iterator[None]:
     start = perf_counter()
     with console.status(f"{message}...", spinner="dots"):
         yield
@@ -38,10 +39,6 @@ def _segmentation_status(message: str, completed: str):
 
 
 class DomainData:
-    def _log(self, message: str) -> None:
-        if getattr(self, "_verbose", False):
-            console.print(message)
-
     def __init__(self, surface_path: Path, center_lines_path: Path, alg_config: AlgConfig) -> None:
         self.warnings: list[str] = []
 
@@ -53,6 +50,10 @@ class DomainData:
             raise UserError("Control spacing must be finite and positive.")
         self._control_spacing = alg_config.control_spacing
 
+        if not np.isfinite(alg_config.mu) or alg_config.mu < 0:
+            raise UserError("Mu must be finite and non-negative.")
+        self._mu = alg_config.mu
+
         if (
             not np.isfinite(alg_config.optimisation_relative_tolerance)
             or not 0 <= alg_config.optimisation_relative_tolerance < 1
@@ -61,7 +62,7 @@ class DomainData:
         self._relative_tolerance = alg_config.optimisation_relative_tolerance
 
         for value in (alg_config.voxel_levels, alg_config.control_levels, alg_config.iterations_per_level):
-            if not isinstance(value, int) or value < 1:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise UserError("Optimisation levels and iteration limits must be positive integers.")
 
         self._voxel_levels = alg_config.voxel_levels
@@ -77,6 +78,10 @@ class DomainData:
         self._build_centerline_dependencies(center_lines_path)
 
         self._translation = np.zeros(3, dtype=int)
+
+    def _log(self, message: str) -> None:
+        if getattr(self, "_verbose", False):
+            console.print(message)
 
     @property
     def precision(self) -> float:
@@ -109,12 +114,15 @@ class DomainData:
         return cross_section[top : cross_section.shape[0] - top, left : cross_section.shape[1] - left]
 
     def _set_build_direction(self, build_direction: np.ndarray) -> None:
-        self._build_direction = np.asarray(build_direction, dtype=np.float64)
+        self._build_direction = np.array(build_direction, dtype=np.float64, copy=True)
+
+        if self._build_direction.shape != (3,):
+            raise UserError("Build direction must contain exactly three components.")
 
         norm = np.linalg.norm(self._build_direction)
 
         if not np.isfinite(norm) or norm < 1e-12:
-            raise ValueError("Build direciton must be finite and nonzero vector.")
+            raise UserError("Build direction must be a finite, nonzero vector.")
 
         self._build_direction /= norm
 
@@ -403,7 +411,6 @@ class DomainData:
             TextColumn("[white]{task.elapsed:0.1f}s"),
             console=console,
             transient=True,
-            disable=not show_progress,
         ) as progress:
             task = progress.add_task("Finding closest centrelines", total=n_voxels)
 
@@ -491,6 +498,7 @@ class DomainData:
         return level
 
     def compute_segmentation(self, cross_section: np.ndarray) -> np.ndarray:
+        """Register the cross-section coarse-to-fine and return full-resolution filament labels."""
         distance_field = self._compute_cross_section_distance_field(cross_section)
         domain_size = (self._grid_shape - 1) * self._precision
         if np.any(domain_size <= 0):
@@ -499,13 +507,12 @@ class DomainData:
         schedule = _multilevel_schedule(self._voxel_levels, self._control_levels, self._grid_shape)
         n_cells = np.ceil(domain_size / (self._control_spacing * 2 ** (self._control_levels - 1))).astype(int)
         physical_spacing = domain_size / n_cells
-        displacements = None
-        translation_mm = None
+        displacements: np.ndarray | None = None
+        translation_mm: np.ndarray | None = None
         quadrature_order = 1
         previous_factor = None
         previous_control = None
-        level = None
-        mu = 0.1
+        level: DomainData | None = None
         beta = 1.0
 
         start = perf_counter()
@@ -521,6 +528,8 @@ class DomainData:
                 level = self._make_registration_level(factor)
                 level._prepare_interface_indicator(cross_section, distance_field)
 
+            assert level is not None
+
             if displacements is None:
                 with _segmentation_status("Optimising global translation", "Global translation optimised"):
                     translation, cost = level._optimise_translation(distance_field)
@@ -535,6 +544,7 @@ class DomainData:
                 n_cells *= 2
                 physical_spacing = domain_size / n_cells
 
+            assert translation_mm is not None
             control_spacing = physical_spacing / level._precision
             basis = self._precompute_bspline_basis(level._grid_shape, displacements.shape[:3], control_spacing)
             self._log(f"Control grid: {displacements.shape[:3]}, spacing={physical_spacing} mm")
@@ -545,11 +555,16 @@ class DomainData:
                     control_spacing,
                     basis,
                     distance_field,
-                    mu,
+                    self._mu,
                     beta,
                     max_iterations=self._iterations_per_level,
                     initial_quadrature_order=quadrature_order,
                     translation_mm=translation_mm,
+                )
+
+            if index == len(schedule) and level._last_termination == "maximum_iterations":
+                console.print(
+                    f"  [yellow]⚠ Maximum number of iterations ({self._iterations_per_level}) reached.[/yellow]"
                 )
 
             previous_factor = factor
@@ -557,10 +572,11 @@ class DomainData:
 
         assert level is self and displacements is not None and translation_mm is not None
         self._translation = np.rint(translation_mm / self._precision).astype(int)
-        correction_norms = np.linalg.norm(displacements - translation_mm, axis=-1)
-        self._log(f"Final objective: {objective:.8f} mm")
-        self._log(f"Mean control coefficient correction: {np.mean(correction_norms):.6f} mm")
-        self._log(f"Maximum control coefficient correction: {np.max(correction_norms):.6f} mm")
+        if getattr(self, "_verbose", False):
+            correction_norms = np.linalg.norm(displacements - translation_mm, axis=-1)
+            self._log(f"Final objective: {objective:.8f} mm")
+            self._log(f"Mean control coefficient correction: {np.mean(correction_norms):.6f} mm")
+            self._log(f"Maximum control coefficient correction: {np.max(correction_norms):.6f} mm")
 
         with _segmentation_status("Computing labelled voxelisation", "Labelled voxelisation computed"):
             labels = self._compute_deformed_labeled_voxelisation(displacements / self._precision, basis, distance_field)
@@ -806,22 +822,6 @@ class DomainData:
 
         return translation, cost
 
-    def _build_displacement_control_grid(self, target_spacing: float = 0.05) -> tuple[np.ndarray, np.ndarray]:
-        """Build a uniform cubic B-spline control grid with exterior support."""
-        if not np.isfinite(target_spacing) or target_spacing <= 0:
-            raise ValueError("Target control grid spacing must be finite and positive.")
-
-        domain_size = self._grid_shape - 1
-        if np.any(domain_size <= 0):
-            raise ValueError("The displacement control grid requires a three-dimensional domain.")
-
-        n_cells = np.ceil(domain_size * self._precision / target_spacing).astype(int)
-        control_spacing = domain_size / n_cells
-        displacements = np.empty((*tuple(n_cells + 3), 3), dtype=np.float64)
-        displacements[:] = self._translation
-
-        return displacements, control_spacing
-
     @staticmethod
     def _compute_neo_hookean_energy_and_gradient(
         displacements: np.ndarray, control_spacing: np.ndarray, beta: float, quadrature_order: int = 5
@@ -954,7 +954,7 @@ class DomainData:
         basis: tuple,
         cross_section_distance_field: np.ndarray,
     ) -> tuple[float, np.ndarray, bool]:
-        """Evaluate the registration cost in mm and its analytical gradient."""
+        """Evaluate registration cost in mm and its gradient with respect to voxel coefficients."""
         start = perf_counter()
 
         self._ensure_displacement_region(displacements, cross_section_distance_field, basis)
@@ -993,7 +993,6 @@ class DomainData:
                 f"contraction={contraction_time:.3f}s, kernel={kernel_time:.3f}s"
             )
 
-        if getattr(self, "_profile", False):
             console.print(
                 f"Cache: shape={self._interface_indicator.shape}, "
                 f"indicator={self._interface_indicator.nbytes / 1024**3:.3f} GiB, "
@@ -1061,7 +1060,7 @@ class DomainData:
         initial_quadrature_order: int = 1,
         translation_mm: np.ndarray | None = None,
     ) -> tuple[np.ndarray, float, int]:
-        """Minimise the regularised objective with adaptive Gaussian quadrature."""
+        """Minimise the objective in physical displacement coordinates with adaptive Gaussian quadrature."""
         control_shape = displacements.shape
         parameters = displacements.ravel().copy()
         reference = np.empty_like(displacements)
@@ -1297,9 +1296,6 @@ class DomainData:
 
         self._last_termination = termination
 
-        if termination == "maximum_iterations":
-            console.print(f"  [yellow]⚠ Maximum number of iterations ({max_iterations}) reached.[/yellow]")
-
         self._log(
             f"Termination: {termination.replace('_', ' ')}\n"
             f"Accepted iterations: {iterations}\n"
@@ -1339,12 +1335,6 @@ class DomainData:
             r += s * (alpha - beta)
 
         return -r
-
-    def _compute_labeled_voxelisation(self, nearest_sweep_indices: np.ndarray) -> np.ndarray:
-        labels = nearest_sweep_indices.astype(np.uint32) + 1
-        labels[self._void_distance_field <= 0] = 0
-
-        return labels
 
     def _compute_deformed_labeled_voxelisation(
         self, displacements: np.ndarray, basis: tuple, cross_section_distance_field: np.ndarray
@@ -1929,7 +1919,7 @@ def _evaluate_displacement_and_gradient(
     compute_displacement: bool = True,
     compute_gradient: bool = True,
 ) -> tuple[tuple[float, float, float], np.ndarray]:
-    """Evaluate the spline displacement and deformation gradient on the domain."""
+    """Direct pointwise spline evaluator retained as a numerical regression reference."""
     hx, hy, hz = control_spacing
     nx, ny, nz = displacements.shape[:3]
     i, xi = _control_cell_coordinate(x, hx, nx - 3)
@@ -1965,22 +1955,6 @@ def _evaluate_displacement_and_gradient(
                         F[d, 2] += value * dN_dz
 
     return (ux, uy, uz), F
-
-
-@njit(inline="always")
-def _interpolate_displacement(
-    displacements: np.ndarray, control_spacing: np.ndarray, x: float, y: float, z: float
-) -> tuple[float, float, float]:
-    displacement, _ = _evaluate_displacement_and_gradient(displacements, control_spacing, x, y, z, True, False)
-    return displacement
-
-
-@njit(inline="always")
-def _compute_deformation_gradient(
-    displacements: np.ndarray, control_spacing: np.ndarray, x: float, y: float, z: float
-) -> np.ndarray:
-    _, F = _evaluate_displacement_and_gradient(displacements, control_spacing, x, y, z, False, True)
-    return F
 
 
 @njit(inline="always")
