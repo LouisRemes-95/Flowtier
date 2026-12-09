@@ -890,7 +890,7 @@ class DomainData:
     def _compute_neo_hookean_energy_and_gradient(
         displacements: np.ndarray, control_spacing: np.ndarray, quadrature_order: int = 5
     ) -> tuple[float, np.ndarray]:
-        """Evaluate the domain-averaged elastic energy and its coefficient gradient."""
+        """Evaluate the domain-averaged quadratic elastic penalty and its coefficient gradient."""
         n_cells = tuple(n - 3 for n in displacements.shape[:3])
         basis, weights = _gaussian_bspline_dependencies(n_cells, tuple(control_spacing), quadrature_order)
         coefficients = displacements - displacements[0, 0, 0]
@@ -919,7 +919,9 @@ class DomainData:
         log_jacobian = np.log(jacobian)
         energy = 0.5 * (np.sum(F * F, axis=(-2, -1)) - 3.0) - log_jacobian + 0.5 * log_jacobian**2
         P = F + ((log_jacobian - 1.0) / jacobian)[..., None, None] * C
-        P *= weights[..., None, None]
+        reference_energy = 0.1
+        P *= (2.0 * energy / reference_energy * weights)[..., None, None]
+        energy = energy**2 / reference_energy
 
         gradient = np.zeros_like(displacements)
         for direction in range(3):
