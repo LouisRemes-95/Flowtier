@@ -9,8 +9,7 @@ from rich.traceback import install
 from rich_argparse import RichHelpFormatter
 
 from flowtier.common import UserError, console
-from flowtier.data_handling import AlgConfig
-from flowtier.studio import AppConfig, Mode, run_flowtier_studio
+from flowtier.data_handling import AlgConfig, DomainData
 
 install(show_locals=True)
 
@@ -27,8 +26,8 @@ class RichArgumentParser(argparse.ArgumentParser):
 def build_parser() -> RichArgumentParser:
     parser = RichArgumentParser(
         prog="Flowtier",
-        description="Interactive filament segmentation from a solid-void interface, filament centerlines "
-        "and a representative filament cross-section.",
+        description="Filament segmentation from a solid-void interface, filament centerlines "
+        "and an analytical reference segment.",
         formatter_class=RichHelpFormatter,
         allow_abbrev=False,
     )
@@ -44,12 +43,6 @@ def build_parser() -> RichArgumentParser:
         "centerlines_path",
         type=Path,
         help="Path to the filament centerlines (.npz)",
-    )
-    input_group.add_argument(
-        "-css",
-        "--cross-section-state-path",
-        type=Path,
-        help="Path to the saved cross-section state (.npz)",
     )
 
     output_group = parser.add_argument_group("Output options")
@@ -84,6 +77,13 @@ def build_parser() -> RichArgumentParser:
         metavar=("X", "Y", "Z"),
         required=True,
         help="Build direction vector",
+    )
+    algorithm_group.add_argument(
+        "-csl",
+        "--cross-section-length",
+        type=float,
+        required=True,
+        help=r"Length of the reference cross-section segment in \[mm]",
     )
     algorithm_group.add_argument(
         "-cs",
@@ -138,15 +138,6 @@ def build_parser() -> RichArgumentParser:
     execution_group = parser.add_argument_group("Execution options")
 
     execution_group.add_argument(
-        "-m",
-        "--mode",
-        type=Mode,
-        choices=list(Mode),
-        default=Mode.RESUME,
-        help="Execution mode: reset the cross-section, resume a saved state or run without the GUI "
-        "(default: %(default)s)",
-    )
-    execution_group.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -165,15 +156,6 @@ def resolve_input_path(path: Path, name: str) -> Path:
     return path
 
 
-def resolve_cross_section_state_path(path: Path | None, fallback_dir: Path) -> Path:
-    path = (path or fallback_dir / "cross_section_state.npz").resolve()
-    path = path.with_suffix(".npz")
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    return path
-
-
 def resolve_output_path(surface_path: Path, output_dir: Path | None, output_name: str | None) -> Path:
     output_dir = (output_dir or surface_path.parent).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -181,7 +163,7 @@ def resolve_output_path(surface_path: Path, output_dir: Path | None, output_name
     if output_name is None:
         output_name = surface_path.name.removesuffix("".join(surface_path.suffixes))
 
-    return output_dir / f"{output_name.removesuffix('.npz')}.npz"
+    return output_dir / f"{output_name}.npz"
 
 
 def main() -> int:
@@ -189,7 +171,7 @@ def main() -> int:
 
     console.print(
         Panel(
-            "[bold cyan]Flowtier[/bold cyan]\nFilament segmentation interface",
+            "[bold cyan]Flowtier[/bold cyan]\nFilament segmentation",
             border_style="cyan",
             expand=False,
         )
@@ -200,23 +182,13 @@ def main() -> int:
     try:
         surface_path = resolve_input_path(args.surface_path, "Surface")
         centerlines_path = resolve_input_path(args.centerlines_path, "Centerlines")
-        cross_section_state_path = resolve_cross_section_state_path(
-            args.cross_section_state_path, centerlines_path.parent
-        )
         output_path = resolve_output_path(surface_path, args.output_dir, args.output_name)
-
-        app_config = AppConfig(
-            surface_path=surface_path,
-            center_lines_path=centerlines_path,
-            cross_section_state_path=cross_section_state_path,
-            output_path=output_path,
-            mode=args.mode,
-        )
 
         alg_config = AlgConfig(
             precision=args.precision,
             build_direction=np.array(args.build_direction),
             control_spacing=args.control_spacing,
+            cross_section_length=args.cross_section_length,
             mu=args.mu,
             optimisation_relative_tolerance=args.optimisation_relative_tolerance,
             voxel_levels=args.voxel_levels,
@@ -226,7 +198,22 @@ def main() -> int:
             max_labels=args.max_labels,
         )
 
-        return run_flowtier_studio(app_config, alg_config)
+        domain_data = DomainData(surface_path, centerlines_path, alg_config)
+        for warning in domain_data.warnings:
+            console.print(warning)
+        console.print("[green]✔ Domain data built[/green]")
+
+        labels = domain_data.compute_segmentation()
+
+        with console.status("Writing output...", spinner="dots"):
+            np.savez_compressed(output_path, labeled_voxelisation=labels)
+        try:
+            relative_path = output_path.relative_to(Path.cwd())
+        except ValueError:
+            relative_path = output_path
+        console.print(f"💾 Wrote labelled voxelisation to {relative_path}", highlight=False)
+
+        return 0
 
     except UserError as exc:
         console.print(f"[bold red]✖ Error:[/bold red] {exc}", highlight=False)
