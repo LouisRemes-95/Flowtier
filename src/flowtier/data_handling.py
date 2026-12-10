@@ -109,8 +109,8 @@ class DomainData:
 
         self._set_build_direction(alg_config.build_direction)
         self._set_and_adjust_boundaries(surface_path)
-        self._build_void_distance_field(surface_path, subdivisions=2, chunk_size=1_000_000)
         self._build_centerline_dependencies(center_lines_path)
+        self._build_void_distance_field(surface_path, subdivisions=2, chunk_size=1_000_000)
 
     def _log(self, message: str) -> None:
         if self._verbose:
@@ -419,13 +419,42 @@ class DomainData:
             self._log(f"Mean control coefficient correction: {np.mean(correction_norms):.6f} mm")
             self._log(f"Maximum control coefficient correction: {np.max(correction_norms):.6f} mm")
 
+        del level
+
         with _segmentation_status("Computing labelled voxelisation", "Labelled voxelisation computed"):
-            labels = level._compute_deformed_labeled_voxelisation(displacements / self._precision, basis)
+            labels = self._compute_deformed_labeled_voxelisation(displacements / self._precision, basis)
 
         if self._max_labels is not None:
             self._limit_labels(labels)
 
         console.print(f"[green]✔[/green] Segmentation completed ({perf_counter() - start:.3f} s)")
+
+        return labels
+
+    def _compute_deformed_labeled_voxelisation(self, displacements: np.ndarray, basis: tuple) -> np.ndarray:
+        """Generate the labelled voxelisation using the backward deformation field."""
+        x_basis, y_basis, z_basis = basis
+
+        x_indices, x_weights, _ = x_basis
+        y_indices, y_weights, _ = y_basis
+        z_indices, z_weights, _ = z_basis
+
+        coefficients = displacements[x_indices[:, None] + np.arange(4)]
+        x_values = np.einsum("xa,xajkd->xjkd", x_weights, coefficients)
+
+        labels = np.empty(tuple(self._grid_shape), dtype=np.uint32)
+
+        _compute_deformed_labeled_voxelisation_kernel(
+            x_values,
+            y_indices,
+            y_weights,
+            z_indices,
+            z_weights,
+            self._affine_projection_coefficients,
+            self._cross_section_length / (2 * self._precision),
+            self._void_distance_field,
+            labels,
+        )
 
         return labels
 
@@ -494,18 +523,9 @@ class _RegistrationLevel:
         self, shape: tuple[int, int, int], origin: tuple[int, int, int], output: np.ndarray | None = None
     ) -> np.ndarray:
         indicator = np.empty(shape, dtype=np.uint8) if output is None else output
-        n_voxels = int(np.prod(shape))
-
-        for start in range(0, n_voxels, 8_000_000):
-            _compute_interface_indicator_kernel(
-                start,
-                min(start + 8_000_000, n_voxels),
-                self._affine_projection_coefficients,
-                self._half_length,
-                indicator,
-                self._sigma,
-                *origin,
-            )
+        _compute_interface_indicator_kernel(
+            self._affine_projection_coefficients, self._half_length, indicator, self._sigma, *origin
+        )
 
         return indicator
 
@@ -1082,33 +1102,6 @@ class _RegistrationLevel:
 
         return -r
 
-    def _compute_deformed_labeled_voxelisation(self, displacements: np.ndarray, basis: tuple) -> np.ndarray:
-        """Generate the labelled voxelisation using the backward deformation field."""
-        x_basis, y_basis, z_basis = basis
-
-        x_indices, x_weights, _ = x_basis
-        y_indices, y_weights, _ = y_basis
-        z_indices, z_weights, _ = z_basis
-
-        coefficients = displacements[x_indices[:, None] + np.arange(4)]
-        x_values = np.einsum("xa,xajkd->xjkd", x_weights, coefficients)
-
-        labels = np.empty(tuple(self._grid_shape), dtype=np.uint32)
-
-        _compute_deformed_labeled_voxelisation_kernel(
-            x_values,
-            y_indices,
-            y_weights,
-            z_indices,
-            z_weights,
-            self._affine_projection_coefficients,
-            self._half_length,
-            self._void_distance_field,
-            labels,
-        )
-
-        return labels
-
 
 def _multilevel_schedule(voxel_levels: int, control_levels: int, grid_shape: np.ndarray) -> list[tuple[int, int]]:
     """Alternate control-grid and voxel-grid refinement, ending at full resolution."""
@@ -1306,8 +1299,6 @@ def _closest_segments(
 
 @njit(parallel=True, cache=True)
 def _compute_interface_indicator_kernel(
-    start: int,
-    stop: int,
     coefficients: np.ndarray,
     half_length: float,
     output: np.ndarray,
@@ -1316,19 +1307,19 @@ def _compute_interface_indicator_kernel(
     origin_y: int,
     origin_z: int,
 ) -> None:
-    _, ny, nz = output.shape
+    nx, ny, nz = output.shape
 
-    for p in prange(start, stop):
-        index = np.int64(p)
-        i = index // (ny * nz)
-        j = (index // nz) % ny
-        k = index % nz
+    for row in prange(nx * ny):
+        index = np.int64(row)
+        i = index // ny
+        j = index % ny
 
-        _, minimum, second_minimum = _closest_segments(
-            coefficients, i + origin_x, j + origin_y, k + origin_z, half_length
-        )
-        interface_distance = 0.5 * (np.sqrt(second_minimum) - np.sqrt(minimum))
-        output[i, j, k] = np.uint8(np.rint(255.0 * np.exp(-0.5 * (interface_distance / sigma) ** 2)))
+        for k in range(nz):
+            _, minimum, second_minimum = _closest_segments(
+                coefficients, i + origin_x, j + origin_y, k + origin_z, half_length
+            )
+            interface_distance = 0.5 * (np.sqrt(second_minimum) - np.sqrt(minimum))
+            output[i, j, k] = np.uint8(np.rint(255.0 * np.exp(-0.5 * (interface_distance / sigma) ** 2)))
 
 
 @njit(parallel=True, cache=True)
@@ -1440,62 +1431,6 @@ def _cubic_bspline_basis(t: float) -> tuple[tuple[float, float, float, float], t
     )
     derivatives = (-0.5 * r * r, 1.5 * t2 - 2.0 * t, 0.5 + t - 1.5 * t2, 0.5 * t2)
     return weights, derivatives
-
-
-@njit(inline="always")
-def _control_cell_coordinate(x: float, spacing: float, n_cells: int) -> tuple[int, float]:
-    """Locate a coordinate in the physical control-cell domain."""
-    q = min(max(x / spacing, 0.0), float(n_cells))
-    i = min(int(np.floor(q)), n_cells - 1)
-    return i, q - i
-
-
-@njit(inline="never")
-def _evaluate_displacement_and_gradient(
-    displacements: np.ndarray,
-    control_spacing: np.ndarray,
-    x: float,
-    y: float,
-    z: float,
-    compute_displacement: bool = True,
-    compute_gradient: bool = True,
-) -> tuple[tuple[float, float, float], np.ndarray]:
-    """Direct pointwise spline evaluator retained as a numerical regression reference."""
-    hx, hy, hz = control_spacing
-    nx, ny, nz = displacements.shape[:3]
-    i, xi = _control_cell_coordinate(x, hx, nx - 3)
-    j, eta = _control_cell_coordinate(y, hy, ny - 3)
-    k, zeta = _control_cell_coordinate(z, hz, nz - 3)
-    wx, dx = _cubic_bspline_basis(xi)
-    wy, dy = _cubic_bspline_basis(eta)
-    wz, dz = _cubic_bspline_basis(zeta)
-
-    ux = displacements[i, j, k, 0]
-    uy = displacements[i, j, k, 1]
-    uz = displacements[i, j, k, 2]
-    F = np.eye(3, dtype=np.float64)
-
-    for a in range(4):
-        for b in range(4):
-            for c in range(4):
-                if compute_displacement:
-                    weight = wx[a] * wy[b] * wz[c]
-                    ux += weight * (displacements[i + a, j + b, k + c, 0] - displacements[i, j, k, 0])
-                    uy += weight * (displacements[i + a, j + b, k + c, 1] - displacements[i, j, k, 1])
-                    uz += weight * (displacements[i + a, j + b, k + c, 2] - displacements[i, j, k, 2])
-
-                if compute_gradient:
-                    dN_dx = dx[a] * wy[b] * wz[c] / hx
-                    dN_dy = wx[a] * dy[b] * wz[c] / hy
-                    dN_dz = wx[a] * wy[b] * dz[c] / hz
-
-                    for d in range(3):
-                        value = displacements[i + a, j + b, k + c, d] - displacements[i, j, k, d]
-                        F[d, 0] += value * dN_dx
-                        F[d, 1] += value * dN_dy
-                        F[d, 2] += value * dN_dz
-
-    return (ux, uy, uz), F
 
 
 @njit(inline="always")
