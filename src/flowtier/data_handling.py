@@ -11,9 +11,8 @@ import igl
 import numpy as np
 import trimesh
 from numba import njit, prange
-from pyvista import PolyData
 from rich.progress import BarColumn, Progress, TextColumn
-from scipy.ndimage import binary_dilation, binary_erosion, binary_propagation
+from scipy.ndimage import binary_dilation, binary_propagation
 
 from flowtier.common import UserError, console
 
@@ -23,6 +22,7 @@ class AlgConfig:
     precision: float
     build_direction: np.ndarray
     control_spacing: float
+    cross_section_length: float
     mu: float = 0.1
     optimisation_relative_tolerance: float = 1e-4
     voxel_levels: int = 3
@@ -102,18 +102,18 @@ class DomainData:
         ):
             raise UserError("Maximum number of labels must be a positive integer or None.")
         self._max_labels = max_labels
-        self._cross_section_scale = 1
+
+        if not np.isfinite(alg_config.cross_section_length) or alg_config.cross_section_length <= 0:
+            raise UserError("Cross-section length must be finite and positive.")
+        self._cross_section_length = alg_config.cross_section_length
 
         self._set_build_direction(alg_config.build_direction)
         self._set_and_adjust_boundaries(surface_path)
-        self._build_void_distance_field(surface_path, subdivisions=2, chunk_size=1_000_000)
-        self._build_initial_cross_section()
         self._build_centerline_dependencies(center_lines_path)
-
-        self._translation = np.zeros(3, dtype=int)
+        self._build_void_distance_field(surface_path, subdivisions=2, chunk_size=1_000_000)
 
     def _log(self, message: str) -> None:
-        if getattr(self, "_verbose", False):
+        if self._verbose:
             console.print(message)
 
     @property
@@ -127,24 +127,6 @@ class DomainData:
     @property
     def boundaries(self) -> np.ndarray:
         return self._boundaries
-
-    @property
-    def cross_section(self) -> np.ndarray:
-        return self._cross_section
-
-    @property
-    def cropped_cross_section(self) -> np.ndarray:
-        cross_section = self.cross_section
-        rows = np.flatnonzero(cross_section.any(axis=1))
-        cols = np.flatnonzero(cross_section.any(axis=0))
-
-        if not len(rows) or not len(cols):
-            return cross_section
-
-        top = min(rows[0], cross_section.shape[0] - 1 - rows[-1])
-        left = min(cols[0], cross_section.shape[1] - 1 - cols[-1])
-
-        return cross_section[top : cross_section.shape[0] - top, left : cross_section.shape[1] - left]
 
     def _set_build_direction(self, build_direction: np.ndarray) -> None:
         self._build_direction = np.array(build_direction, dtype=np.float64, copy=True)
@@ -304,49 +286,6 @@ class DomainData:
 
             assert np.all(np.isfinite(self._void_distance_field))
 
-    def _build_initial_cross_section(self) -> None:
-        n = int(np.max(self._grid_shape))
-        shape = (n * 2 + 1,) * 2
-
-        self._cross_section = np.zeros(shape, dtype=bool)
-        self._cross_section[n, n] = True
-
-    def set_cross_section(self, cross_section: np.ndarray) -> None:
-        if cross_section.ndim != 2 or cross_section.size == 0:
-            raise UserError(f"Expected a nonempty two-dimensional cross-section, got {cross_section.shape}.")
-
-        slices = tuple(
-            slice(max(0, (s - t) // 2), max(0, (s - t) // 2) + min(s, t))
-            for s, t in zip(cross_section.shape, self._cross_section.shape, strict=True)
-        )
-        cross_section = cross_section[slices]
-
-        padding = [
-            ((t - s) // 2, (t - s + 1) // 2)
-            for s, t in zip(cross_section.shape, self._cross_section.shape, strict=True)
-        ]
-        self._cross_section = np.pad(cross_section, padding)
-
-    def paint_cross_section(self, i: np.ndarray, j: np.ndarray, value: bool) -> bool:
-        cross_section = self.cross_section
-
-        mirrored_i = cross_section.shape[0] - 1 - i
-
-        if np.all((cross_section[i, j] == value) & (cross_section[mirrored_i, j] == value)):
-            return False
-
-        cross_section[i, j] = value
-        cross_section[mirrored_i, j] = value
-
-        return True
-
-    @staticmethod
-    def _compute_cross_section_distance_field(cross_section: np.ndarray) -> np.ndarray:
-        distance_field = edt.edt(~cross_section, parallel=4, black_border=False)
-        distance_field -= edt.edt(cross_section, parallel=4, black_border=True)
-
-        return distance_field
-
     def _build_centerline_dependencies(self, center_lines_path: Path) -> None:
         with np.load(center_lines_path) as data:
             if len(data.files) != 1:
@@ -360,11 +299,9 @@ class DomainData:
         if center_lines.shape[0] == 0:
             raise UserError("At least one centerline is required.")
 
-        self._center_lines = center_lines.copy()
         center_lines = (center_lines - self.boundaries[0]) / self._precision
 
         self._build_affine_projection_coefficients(center_lines)
-        self._build_nearest_centerline_indices()
 
     def _build_affine_projection_coefficients(self, center_lines: np.ndarray) -> None:
         origins = center_lines.mean(axis=1)
@@ -407,134 +344,8 @@ class DomainData:
 
         return ex, ey
 
-    def _build_nearest_centerline_indices(self) -> None:
-        self._centerline_origin = np.full(3, -1, dtype=int)
-        self._nearest_centerline_indices = self._compute_nearest_centerline_indices(
-            tuple(self._grid_shape + 2), origin=tuple(self._centerline_origin), show_progress=True
-        )
-        self._interface_indicator = None
-        self._interface_origin = self._centerline_origin.copy()
-        self._indicator_cross_section = None
-
-    def _compute_nearest_centerline_indices(
-        self,
-        shape: tuple[int, int, int],
-        origin: tuple[int, int, int] = (0, 0, 0),
-        chunk_size: int = 1_000_000,
-        show_progress: bool = False,
-        output: np.ndarray | None = None,
-    ) -> np.ndarray:
-        coefficients = self._affine_projection_coefficients
-        n_lines = coefficients.shape[0]
-        n_voxels = int(np.prod(shape))
-        n_closest = min(4, n_lines)
-        dtype = np.min_scalar_type(n_lines - 1)
-
-        indices = np.empty((*shape, n_closest), dtype=dtype) if output is None else output
-
-        if not show_progress:
-            chunk_size = max(chunk_size, 8_000_000)
-            for start in range(0, n_voxels, chunk_size):
-                _find_closest_center_lines_kernel(
-                    start, min(start + chunk_size, n_voxels), coefficients, indices, *origin
-                )
-            return indices
-
-        with Progress(
-            TextColumn("{task.description}"),
-            BarColumn(complete_style="blue", finished_style="blue"),
-            TextColumn("{task.percentage:>3.0f}%"),
-            TextColumn("[white]{task.elapsed:0.1f}s"),
-            console=console,
-            transient=True,
-        ) as progress:
-            task = progress.add_task("Finding closest centrelines", total=n_voxels)
-
-            for start in range(0, n_voxels, chunk_size):
-                stop = min(start + chunk_size, n_voxels)
-                _find_closest_center_lines_kernel(start, stop, coefficients, indices, *origin)
-                progress.update(task, advance=stop - start)
-
-        return indices
-
-    def _ensure_nearest_centerline_indices_region(
-        self, shape: tuple[int, int, int], origin: tuple[int, int, int], adaptive: bool = True
-    ) -> None:
-        if _covers_voxel_region(self._nearest_centerline_indices, self._centerline_origin, shape, origin):
-            return
-
-        if adaptive:
-            shape, origin = _adaptive_voxel_region(
-                self._nearest_centerline_indices, self._centerline_origin, shape, origin, self._grid_shape
-            )
-
-        self._nearest_centerline_indices, self._centerline_origin = _extend_voxel_region(
-            array=self._nearest_centerline_indices,
-            array_origin=self._centerline_origin,
-            shape=shape,
-            origin=origin,
-            compute_region=self._compute_nearest_centerline_indices,
-        )
-
-    def _get_nearest_centerline_indices_in_region(
-        self, shape: tuple[int, int, int], origin: tuple[int, int, int] = (0, 0, 0)
-    ) -> np.ndarray:
-        self._ensure_nearest_centerline_indices_region(shape, origin)
-
-        lower = np.asarray(origin) - self._centerline_origin
-        upper = lower + np.asarray(shape)
-
-        slices = tuple(slice(low, up) for low, up in zip(lower, upper, strict=True))
-
-        return self._nearest_centerline_indices[slices]
-
-    def update_segmentation(self) -> None:
-        self.apply_segmentation(self.compute_segmentation(self.cross_section.copy()))
-
-    def _prepare_interface_indicator(self, cross_section: np.ndarray, distance_field: np.ndarray) -> None:
-        if self._interface_indicator is None:
-            self._interface_indicator = np.empty(tuple(self._grid_shape + 2), dtype=np.uint8)
-
-        if self._indicator_cross_section is None or not np.array_equal(cross_section, self._indicator_cross_section):
-            self._indicator_cross_section = None
-
-            with _segmentation_status(
-                "Computing reference interface indicator", "Reference interface indicator computed"
-            ):
-                self._compute_interface_fields(
-                    distance_field,
-                    self._interface_indicator.shape,
-                    tuple(self._interface_origin),
-                    compute_indices=False,
-                    compute_distance_field=False,
-                    indicator_output=self._interface_indicator,
-                )
-
-            self._indicator_cross_section = cross_section.copy()
-
-    def _make_registration_level(self, factor: int) -> "DomainData":
-        """Create an isolated registration context without rebuilding the CT geometry."""
-        if factor == 1:
-            return self
-
-        level = object.__new__(DomainData)
-        level._precision = self._precision * factor
-        level._grid_shape = (self._grid_shape - 1) // factor + 1
-        level._relative_tolerance = self._relative_tolerance
-        level._verbose = getattr(self, "_verbose", False)
-        level._cross_section_scale = factor
-        level._void_distance_field = np.ascontiguousarray(
-            self._void_distance_field[::factor, ::factor, ::factor] / factor
-        )
-        level._affine_projection_coefficients = self._affine_projection_coefficients.copy()
-        level._affine_projection_coefficients[:, (0, 4)] /= factor
-        level._translation = np.rint(self._translation / factor).astype(int)
-        level._build_nearest_centerline_indices()
-        return level
-
-    def compute_segmentation(self, cross_section: np.ndarray) -> np.ndarray:
-        """Register the cross-section coarse-to-fine and return full-resolution filament labels."""
-        distance_field = self._compute_cross_section_distance_field(cross_section)
+    def compute_segmentation(self) -> np.ndarray:
+        """Register the reference segments coarse-to-fine and return full-resolution filament labels."""
         domain_size = (self._grid_shape - 1) * self._precision
         if np.any(domain_size <= 0):
             raise UserError("The displacement control grid requires a three-dimensional domain.")
@@ -547,7 +358,7 @@ class DomainData:
         quadrature_order = 1
         previous_factor = None
         previous_control = None
-        level: DomainData | None = None
+        level: _RegistrationLevel | None = None
 
         start = perf_counter()
         console.print("\n[bold]Segmentation[/bold]")
@@ -559,14 +370,13 @@ class DomainData:
 
             if factor != previous_factor:
                 level = None
-                level = self._make_registration_level(factor)
-                level._prepare_interface_indicator(cross_section, distance_field)
+                level = _RegistrationLevel(self, factor)
 
             assert level is not None
 
             if displacements is None:
                 with _segmentation_status("Optimising global translation", "Global translation optimised"):
-                    translation, cost = level._optimise_translation(distance_field)
+                    translation, cost = level._optimise_translation()
                     if not np.isfinite(cost):
                         raise UserError("No finite global translation objective found.")
                 translation_mm = translation * level._precision
@@ -580,22 +390,21 @@ class DomainData:
 
             assert translation_mm is not None
             control_spacing = physical_spacing / level._precision
-            basis = self._precompute_bspline_basis(level._grid_shape, displacements.shape[:3], control_spacing)
+            basis = level._precompute_bspline_basis(level._grid_shape, displacements.shape[:3], control_spacing)
             self._log(f"Control grid: {displacements.shape[:3]}, spacing={physical_spacing} mm")
 
             with _segmentation_status("Optimising local deformation", "Local deformation optimisation finished"):
-                displacements, objective, quadrature_order = level._optimise_displacement(
+                displacements, objective, quadrature_order, termination = level._optimise_displacement(
                     displacements,
                     control_spacing,
                     basis,
-                    distance_field,
                     self._mu,
+                    translation_mm=translation_mm,
                     max_iterations=self._iterations_per_level,
                     initial_quadrature_order=quadrature_order,
-                    translation_mm=translation_mm,
                 )
 
-            if index == len(schedule) and level._last_termination == "maximum_iterations":
+            if index == len(schedule) and termination == "maximum_iterations":
                 console.print(
                     f"  [yellow]⚠ Maximum number of iterations ({self._iterations_per_level}) reached.[/yellow]"
                 )
@@ -603,21 +412,49 @@ class DomainData:
             previous_factor = factor
             previous_control = control
 
-        assert level is self and displacements is not None and translation_mm is not None
-        self._translation = np.rint(translation_mm / self._precision).astype(int)
-        if getattr(self, "_verbose", False):
+        assert level is not None and previous_factor == 1 and displacements is not None and translation_mm is not None
+        if self._verbose:
             correction_norms = np.linalg.norm(displacements - translation_mm, axis=-1)
             self._log(f"Final objective: {objective:.8f} mm")
             self._log(f"Mean control coefficient correction: {np.mean(correction_norms):.6f} mm")
             self._log(f"Maximum control coefficient correction: {np.max(correction_norms):.6f} mm")
 
+        del level
+
         with _segmentation_status("Computing labelled voxelisation", "Labelled voxelisation computed"):
-            labels = self._compute_deformed_labeled_voxelisation(displacements / self._precision, basis, distance_field)
+            labels = self._compute_deformed_labeled_voxelisation(displacements / self._precision, basis)
 
         if self._max_labels is not None:
             self._limit_labels(labels)
 
         console.print(f"[green]✔[/green] Segmentation completed ({perf_counter() - start:.3f} s)")
+
+        return labels
+
+    def _compute_deformed_labeled_voxelisation(self, displacements: np.ndarray, basis: tuple) -> np.ndarray:
+        """Generate the labelled voxelisation using the backward deformation field."""
+        x_basis, y_basis, z_basis = basis
+
+        x_indices, x_weights, _ = x_basis
+        y_indices, y_weights, _ = y_basis
+        z_indices, z_weights, _ = z_basis
+
+        coefficients = displacements[x_indices[:, None] + np.arange(4)]
+        x_values = np.einsum("xa,xajkd->xjkd", x_weights, coefficients)
+
+        labels = np.empty(tuple(self._grid_shape), dtype=np.uint32)
+
+        _compute_deformed_labeled_voxelisation_kernel(
+            x_values,
+            y_indices,
+            y_weights,
+            z_indices,
+            z_weights,
+            self._affine_projection_coefficients,
+            self._cross_section_length / (2 * self._precision),
+            self._void_distance_field,
+            labels,
+        )
 
         return labels
 
@@ -650,63 +487,57 @@ class DomainData:
             f"({len(present)} → {self._max_labels} labels, {perf_counter() - start:.3f} s).[/yellow]"
         )
 
-    def _compute_interface_fields(
-        self,
-        cross_section_distance_field: np.ndarray,
-        shape: tuple[int, int, int],
-        origin: tuple[int, int, int] = (0, 0, 0),
-        chunk_size: int = 1_000_000,
-        compute_indices: bool = True,
-        compute_distance_field: bool = True,
-        compute_indicator: bool = True,
-        indicator_output: np.ndarray | None = None,
-    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
-        n_voxels = int(np.prod(shape))
-        sigma = max(1.0, 0.001 / self._precision)
 
-        closest = self._get_nearest_centerline_indices_in_region(shape, origin)
+class _RegistrationLevel:
+    """Own the fields and optimisation operations for one voxel resolution."""
 
-        nearest_sweep_indices = np.empty(shape, dtype=closest.dtype) if compute_indices else None
-        interface_distance_field = np.empty(shape, dtype=np.float32) if compute_distance_field else None
-        interface_indicator = (
-            (np.empty(shape, dtype=np.uint8) if indicator_output is None else indicator_output)
-            if compute_indicator
-            else None
-        )
+    def __init__(self, domain: DomainData, factor: int) -> None:
+        self._precision = domain._precision * factor
+        self._grid_shape = (domain._grid_shape - 1) // factor + 1
+        self._relative_tolerance = domain._relative_tolerance
+        self._verbose = domain._verbose
+        self._half_length = domain._cross_section_length / (2 * self._precision)
+        self._sigma = max(1.0, 0.001 / self._precision)
 
-        for start in range(0, n_voxels, chunk_size):
-            stop = min(start + chunk_size, n_voxels)
-            _compute_interface_fields_kernel(
-                start,
-                stop,
-                closest,
-                self._affine_projection_coefficients,
-                cross_section_distance_field,
-                nearest_sweep_indices,
-                interface_distance_field,
-                interface_indicator,
-                sigma,
-                *origin,
-                self._cross_section_scale,
+        if factor == 1:
+            self._void_distance_field = domain._void_distance_field
+            self._affine_projection_coefficients = domain._affine_projection_coefficients
+        else:
+            self._void_distance_field = np.ascontiguousarray(
+                domain._void_distance_field[::factor, ::factor, ::factor] / factor
+            )
+            self._affine_projection_coefficients = domain._affine_projection_coefficients.copy()
+            self._affine_projection_coefficients[:, (0, 4)] /= factor
+
+        self._interface_origin = np.full(3, -1, dtype=int)
+        with _segmentation_status("Computing reference interface indicator", "Reference interface indicator computed"):
+            self._interface_indicator = self._compute_interface_indicator(
+                tuple(self._grid_shape + 2), tuple(self._interface_origin)
             )
 
-        return nearest_sweep_indices, interface_distance_field, interface_indicator
+    def _log(self, message: str) -> None:
+        if self._verbose:
+            console.print(message)
+
+    def _compute_interface_indicator(
+        self, shape: tuple[int, int, int], origin: tuple[int, int, int], output: np.ndarray | None = None
+    ) -> np.ndarray:
+        indicator = np.empty(shape, dtype=np.uint8) if output is None else output
+        _compute_interface_indicator_kernel(
+            self._affine_projection_coefficients, self._half_length, indicator, self._sigma, *origin
+        )
+
+        return indicator
 
     def _ensure_interface_indicator_region(
-        self,
-        interface_indicator: np.ndarray,
-        interface_origin: np.ndarray,
-        cross_section_distance_field: np.ndarray,
-        shape: tuple[int, int, int],
-        origin: tuple[int, int, int],
-        deformation: bool = False,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        if _covers_voxel_region(interface_indicator, interface_origin, shape, origin):
-            return interface_indicator, interface_origin
+        self, shape: tuple[int, int, int], origin: tuple[int, int, int], deformation: bool = False
+    ) -> None:
+        if _covers_voxel_region(self._interface_indicator, self._interface_origin, shape, origin):
+            return
 
         shape, origin = _adaptive_voxel_region(
-            interface_indicator,
-            interface_origin,
+            self._interface_indicator,
+            self._interface_origin,
             shape,
             origin,
             self._grid_shape,
@@ -714,103 +545,59 @@ class DomainData:
             padding_factor=1.0 if deformation else 0.5,
         )
 
-        self._ensure_nearest_centerline_indices_region(shape, origin, adaptive=False)
-
-        def compute_region(shape: tuple[int, int, int], origin: tuple[int, int, int], output: np.ndarray) -> None:
-            self._compute_interface_fields(
-                cross_section_distance_field,
-                shape=shape,
-                origin=origin,
-                compute_indices=False,
-                compute_distance_field=False,
-                indicator_output=output,
-                chunk_size=8_000_000,
-            )
-
-        return _extend_voxel_region(
-            array=interface_indicator,
-            array_origin=interface_origin,
+        self._interface_indicator, self._interface_origin = _extend_voxel_region(
+            array=self._interface_indicator,
+            array_origin=self._interface_origin,
             shape=shape,
             origin=origin,
-            compute_region=compute_region,
+            compute_region=self._compute_interface_indicator,
         )
 
-    def _ensure_translation_region(
-        self,
-        translation: np.ndarray,
-        interface_indicator: np.ndarray,
-        interface_origin: np.ndarray,
-        cross_section_distance_field: np.ndarray,
-        step: int = 0,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def _ensure_translation_region(self, translation: np.ndarray, step: int = 0) -> None:
         """Ensure sufficient indicator coverage for translation evaluations."""
-
         origin = translation - step
         shape = self._grid_shape + 2 * step
 
-        return self._ensure_interface_indicator_region(
-            interface_indicator,
-            interface_origin,
-            cross_section_distance_field,
-            shape=tuple(shape),
-            origin=tuple(origin),
-        )
+        self._ensure_interface_indicator_region(tuple(shape), tuple(origin))
 
-    def _compute_translation_cost(
-        self, translation: np.ndarray, interface_indicator: np.ndarray, interface_origin: np.ndarray
-    ) -> float:
+    def _compute_translation_cost(self, translation: np.ndarray) -> float:
         """Evaluate the physical distance cost of an integer backward translation."""
-        offset = translation - interface_origin
+        offset = translation - self._interface_origin
 
-        if np.any(offset < 0) or np.any(offset + self._grid_shape > np.asarray(interface_indicator.shape)):
+        if np.any(offset < 0) or np.any(offset + self._grid_shape > np.asarray(self._interface_indicator.shape)):
             raise ValueError("Insufficient interface indicator padding.")
 
         return self._precision * _compute_translation_cost_kernel(
-            interface_indicator, self._void_distance_field, offset
+            self._interface_indicator, self._void_distance_field, offset
         )
 
-    def _compute_translation_sensitivities(
-        self, translation: np.ndarray, interface_indicator: np.ndarray, interface_origin: np.ndarray, step: int = 1
-    ) -> np.ndarray:
+    def _compute_translation_sensitivities(self, translation: np.ndarray, step: int = 1) -> np.ndarray:
         """Evaluate the six neighbouring integer translation costs."""
         if step <= 0:
             raise ValueError("Step must be positive.")
 
-        offset = translation - interface_origin
+        offset = translation - self._interface_origin
 
         if np.any(offset - step < 0) or np.any(
-            offset + self._grid_shape + step > np.asarray(interface_indicator.shape)
+            offset + self._grid_shape + step > np.asarray(self._interface_indicator.shape)
         ):
             raise ValueError("Insufficient interface indicator padding.")
 
         return self._precision * _compute_translation_sensitivities_kernel(
-            interface_indicator, self._void_distance_field, offset, step
+            self._interface_indicator, self._void_distance_field, offset, step
         )
 
-    def _optimise_translation(
-        self, cross_section_distance_field: np.ndarray, max_iterations: int = 100
-    ) -> tuple[np.ndarray, float]:
+    def _optimise_translation(self, max_iterations: int = 100) -> tuple[np.ndarray, float]:
         """Minimise the integer translation cost using expanding line searches."""
 
-        translation = self._translation.copy()
-
-        assert self._interface_indicator is not None
-
-        self._interface_indicator, self._interface_origin = self._ensure_translation_region(
-            translation, self._interface_indicator, self._interface_origin, cross_section_distance_field
-        )
-        cost = self._compute_translation_cost(translation, self._interface_indicator, self._interface_origin)
+        translation = np.zeros(3, dtype=int)
+        cost = self._compute_translation_cost(translation)
 
         self._log(f"Initial translation: {translation}, cost={cost:.8f}")
 
         for iteration in range(max_iterations):
-            self._interface_indicator, self._interface_origin = self._ensure_translation_region(
-                translation, self._interface_indicator, self._interface_origin, cross_section_distance_field, step=1
-            )
-
-            costs = self._compute_translation_sensitivities(
-                translation, self._interface_indicator, self._interface_origin
-            )
+            self._ensure_translation_region(translation, step=1)
+            costs = self._compute_translation_sensitivities(translation)
 
             best_translation = translation.copy()
             best_cost = cost
@@ -847,16 +634,8 @@ class DomainData:
                             candidate_cost = costs[axis, int(delta[axis] > 0)]
 
                         else:
-                            self._interface_indicator, self._interface_origin = self._ensure_translation_region(
-                                candidate,
-                                self._interface_indicator,
-                                self._interface_origin,
-                                cross_section_distance_field,
-                            )
-
-                            candidate_cost = self._compute_translation_cost(
-                                candidate, self._interface_indicator, self._interface_origin
-                            )
+                            self._ensure_translation_region(candidate)
+                            candidate_cost = self._compute_translation_cost(candidate)
 
                         if candidate_cost < best_cost:
                             best_translation = candidate
@@ -934,16 +713,11 @@ class DomainData:
 
     @staticmethod
     def _displacement_indicator_region(
-        displacements: np.ndarray, grid_shape: np.ndarray, basis: tuple | None = None
+        displacements: np.ndarray, grid_shape: np.ndarray, basis: tuple
     ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
         """Bound mapped voxel coordinates using separable B-spline contractions."""
         if not np.all(np.isfinite(displacements)):
             raise ValueError("Displacement coefficients must be finite.")
-
-        if basis is None:
-            n_cells = np.asarray(displacements.shape[:3]) - 3
-            control_spacing = (grid_shape - 1) / n_cells
-            basis = DomainData._precompute_bspline_basis(grid_shape, displacements.shape[:3], control_spacing)
 
         lower = np.empty(3, dtype=np.int64)
         upper = np.empty(3, dtype=np.int64)
@@ -962,20 +736,10 @@ class DomainData:
 
         return tuple(upper - lower), tuple(lower)
 
-    def _ensure_displacement_region(
-        self, displacements: np.ndarray, cross_section_distance_field: np.ndarray, basis: tuple
-    ) -> None:
+    def _ensure_displacement_region(self, displacements: np.ndarray, basis: tuple) -> None:
         """Extend the cached indicator to cover all mapped voxel coordinates."""
-        assert self._interface_indicator is not None
         shape, origin = self._displacement_indicator_region(displacements, self._grid_shape, basis)
-        self._interface_indicator, self._interface_origin = self._ensure_interface_indicator_region(
-            self._interface_indicator,
-            self._interface_origin,
-            cross_section_distance_field,
-            shape,
-            origin,
-            deformation=True,
-        )
+        self._ensure_interface_indicator_region(shape, origin, deformation=True)
 
     @staticmethod
     def _precompute_bspline_basis(
@@ -1018,12 +782,9 @@ class DomainData:
         self,
         displacements: np.ndarray,
         basis: tuple,
-        cross_section_distance_field: np.ndarray,
     ) -> tuple[float, np.ndarray, bool]:
         """Evaluate registration cost in mm and its gradient with respect to voxel coefficients."""
-        self._ensure_displacement_region(displacements, cross_section_distance_field, basis)
-
-        assert self._interface_indicator is not None
+        self._ensure_displacement_region(displacements, basis)
 
         x_basis, y_basis, z_basis = basis
 
@@ -1048,7 +809,6 @@ class DomainData:
         displacements: np.ndarray,
         control_spacing: np.ndarray,
         basis: tuple,
-        cross_section_distance_field: np.ndarray,
         mu: float,
         quadrature_order: int = 3,
     ) -> _ObjectiveEvaluation:
@@ -1061,7 +821,7 @@ class DomainData:
             return _ObjectiveEvaluation(np.inf, np.full_like(displacements, np.nan), np.inf, False)
 
         registration_cost, registration_gradient, missed_inversion = self._compute_registration_cost_and_gradient(
-            displacements, basis, cross_section_distance_field
+            displacements, basis
         )
 
         if not np.isfinite(registration_cost):
@@ -1149,17 +909,16 @@ class DomainData:
         displacements: np.ndarray,
         control_spacing: np.ndarray,
         basis: tuple,
-        cross_section_distance_field: np.ndarray,
         mu: float,
+        translation_mm: np.ndarray,
         max_iterations: int = 100,
         initial_quadrature_order: int = 1,
-        translation_mm: np.ndarray | None = None,
-    ) -> tuple[np.ndarray, float, int]:
+    ) -> tuple[np.ndarray, float, int, str]:
         """Minimise the objective in physical displacement coordinates with adaptive Gaussian quadrature."""
         control_shape = displacements.shape
         parameters = displacements.ravel().copy()
         reference = np.empty_like(displacements)
-        reference[:] = self._translation * self._precision if translation_mm is None else translation_mm
+        reference[:] = translation_mm
         reference = reference.ravel()
 
         quadrature_order = initial_quadrature_order
@@ -1173,7 +932,6 @@ class DomainData:
                 parameters.reshape(control_shape) / self._precision,
                 control_spacing,
                 basis,
-                cross_section_distance_field,
                 mu,
                 quadrature_order,
             )
@@ -1287,7 +1045,7 @@ class DomainData:
             parameters, current = result.parameters, candidate
             iterations += 1
 
-            if getattr(self, "_verbose", False):
+            if self._verbose:
                 self._log(
                     f"Iteration {iterations}: q={quadrature_order}, J={current.cost:.8f}, "
                     f"J_V={current.cost - current.weighted_elastic_energy:.8f}, "
@@ -1304,7 +1062,6 @@ class DomainData:
         if not current.admissible:
             raise UserError("Invalid final deformation.")
 
-        self._last_termination = termination
         self._log(
             f"Termination: {termination.replace('_', ' ')}\n"
             f"Accepted iterations: {iterations}\n"
@@ -1317,7 +1074,7 @@ class DomainData:
             "Sampled Jacobian checks: Passed"
         )
 
-        return parameters.reshape(control_shape).copy(), current.cost, quadrature_order
+        return parameters.reshape(control_shape).copy(), current.cost, quadrature_order, termination
 
     @staticmethod
     def _compute_lbfgs_direction(
@@ -1344,160 +1101,6 @@ class DomainData:
             r += s * (alpha - beta)
 
         return -r
-
-    def _compute_deformed_labeled_voxelisation(
-        self, displacements: np.ndarray, basis: tuple, cross_section_distance_field: np.ndarray
-    ) -> np.ndarray:
-        """Generate the labelled voxelisation using the backward deformation field."""
-        x_basis, y_basis, z_basis = basis
-
-        x_indices, x_weights, _ = x_basis
-        y_indices, y_weights, _ = y_basis
-        z_indices, z_weights, _ = z_basis
-
-        coefficients = displacements[x_indices[:, None] + np.arange(4)]
-        x_values = np.einsum("xa,xajkd->xjkd", x_weights, coefficients)
-
-        labels = np.empty(tuple(self._grid_shape), dtype=np.uint32)
-
-        _compute_deformed_labeled_voxelisation_kernel(
-            x_values,
-            y_indices,
-            y_weights,
-            z_indices,
-            z_weights,
-            self._affine_projection_coefficients,
-            cross_section_distance_field,
-            self._void_distance_field,
-            labels,
-        )
-
-        return labels
-
-    def save_segmentation(self, path: Path) -> None:
-        np.savez_compressed(path, labeled_voxelisation=self._labeled_voxelisation)
-
-    def apply_segmentation(self, labels: np.ndarray) -> None:
-        self._labeled_voxelisation = labels
-
-    def compute_sweep_surface(self, cross_section: np.ndarray) -> PolyData:
-        pixels = np.argwhere(cross_section)
-
-        if len(pixels) == 0:
-            return PolyData()
-
-        pixels = pixels - (np.array(cross_section.shape) - 1) / 2
-
-        box_min = self.boundaries[0] - 2 * self.precision
-        box_max = self.boundaries[1] + 2 * self.precision
-        box_center = (box_min + box_max) / 2
-
-        half_width = self.precision / 2
-
-        all_vertices = []
-        all_faces = []
-        offset = 0
-
-        square = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]])
-
-        # Six faces: two caps and four sides
-        face_pattern = np.array([[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]])
-
-        for center_line in self._center_lines:
-            origin = center_line.mean(axis=0).astype(np.float64)
-
-            direction = center_line[1].astype(np.float64) - center_line[0].astype(np.float64)
-            direction /= np.linalg.norm(direction)
-
-            ex, ey = self._compute_local_basis(direction[None, :])
-            ex, ey = ex[0], ey[0]
-
-            # One infinite line for each painted pixel
-            origin += np.dot(box_center - origin, direction) * direction
-
-            centers = origin + self.precision * (pixels[:, 0, None] * ex + pixels[:, 1, None] * ey)
-
-            # Clip the lines to the expanded domain box
-            t_min = np.full(len(centers), -np.inf)
-            t_max = np.full(len(centers), np.inf)
-            valid = np.ones(len(centers), dtype=bool)
-
-            for axis in range(3):
-                if abs(direction[axis]) < 1e-12:
-                    valid &= (centers[:, axis] >= box_min[axis]) & (centers[:, axis] <= box_max[axis])
-                    continue
-
-                t0 = (box_min[axis] - centers[:, axis]) / direction[axis]
-                t1 = (box_max[axis] - centers[:, axis]) / direction[axis]
-
-                t_min = np.maximum(t_min, np.minimum(t0, t1))
-                t_max = np.minimum(t_max, np.maximum(t0, t1))
-
-            valid &= t_min < t_max
-
-            if not np.any(valid):
-                continue
-
-            starts = centers[valid] + t_min[valid, None] * direction
-            ends = centers[valid] + t_max[valid, None] * direction
-
-            # Square cross-section, aligned with ex and ey
-            corners = half_width * (square[:, 0, None] * ex + square[:, 1, None] * ey)
-
-            vertices = np.concatenate((starts[:, None, :] + corners, ends[:, None, :] + corners), axis=1)
-
-            n = len(vertices)
-
-            faces = face_pattern[None, :, :] + 8 * np.arange(n)[:, None, None] + offset
-
-            faces = np.concatenate((np.full((*faces.shape[:2], 1), 4), faces), axis=2)
-
-            all_vertices.append(vertices.reshape(-1, 3))
-            all_faces.append(faces.reshape(-1, 5))
-
-            offset += 8 * n
-
-        if not all_vertices:
-            return PolyData()
-
-        return PolyData(np.vstack(all_vertices), np.vstack(all_faces).ravel())
-
-    def compute_plotting_surfaces(self, labeled_voxelisation: np.ndarray) -> list[PolyData]:
-        surfaces = []
-
-        labels = np.unique(labeled_voxelisation)
-        labels = labels[labels != 0]
-
-        for label in labels:
-            binary = labeled_voxelisation == label
-
-            shell = binary & ~binary_erosion(binary, border_value=0)
-
-            surface = self.binary_to_voxel_surface(binary, shell, self.precision)
-
-            surface.translate(self.boundaries[0] - self.precision / 2, inplace=True)
-
-            surfaces.append(surface)
-
-        return surfaces
-
-    @staticmethod
-    def binary_to_voxel_surface(binary: np.ndarray, candidates: np.ndarray, voxel_size: float) -> PolyData:
-        indices = np.flatnonzero(candidates)
-        counts = _count_candidate_faces_kernel(binary, indices)
-
-        offsets = np.empty(len(indices) + 1, dtype=np.int64)
-        offsets[0] = 0
-        np.cumsum(counts, out=offsets[1:])
-
-        n_faces = int(offsets[-1])
-
-        vertices = np.empty((n_faces * 4, 3), dtype=np.float32)
-        faces = np.empty((n_faces, 5), dtype=np.int64)
-
-        _build_candidate_faces_kernel(binary, indices, offsets, voxel_size, _CORNERS, vertices, faces)
-
-        return PolyData(vertices, faces.ravel())
 
 
 def _multilevel_schedule(voxel_levels: int, control_levels: int, grid_shape: np.ndarray) -> list[tuple[int, int]]:
@@ -1665,138 +1268,58 @@ def _extend_voxel_region(
 
 
 @njit(inline="always")
-def _closest_centerlines(
-    coefficients: np.ndarray, x: float, y: float, z: float, best_distances: np.ndarray, best_indices: np.ndarray
-) -> None:
-    best_distances.fill(np.inf)
-    best_indices.fill(-1)
-    n_closest = len(best_indices)
+def _segment_distance_squared(u: float, v: float, half_length: float) -> float:
+    du = max(0.0, abs(u) - half_length)
+    return du * du + v * v
+
+
+@njit(inline="always")
+def _closest_segments(
+    coefficients: np.ndarray, x: float, y: float, z: float, half_length: float
+) -> tuple[int, float, float]:
+    nearest_index = 0
+    minimum = np.inf
+    second_minimum = np.inf
 
     for line in range(coefficients.shape[0]):
         a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
         u = a0 + ax * x + ay * y + az * z
         v = b0 + bx * x + by * y + bz * z
-        distance_squared = u * u + v * v
+        distance_squared = _segment_distance_squared(u, v, half_length)
 
-        if distance_squared < best_distances[-1]:
-            pos = n_closest - 1
-            while pos > 0 and distance_squared < best_distances[pos - 1]:
-                best_distances[pos] = best_distances[pos - 1]
-                best_indices[pos] = best_indices[pos - 1]
-                pos -= 1
-            best_distances[pos] = distance_squared
-            best_indices[pos] = line
+        if distance_squared < minimum:
+            second_minimum = minimum
+            minimum = distance_squared
+            nearest_index = line
+        elif distance_squared < second_minimum:
+            second_minimum = distance_squared
 
-
-@njit(parallel=True, cache=True)
-def _find_closest_center_lines_kernel(
-    start: int, stop: int, coefficients: np.ndarray, output: np.ndarray, origin_x: int, origin_y: int, origin_z: int
-) -> None:
-    _, ny, nz, n_closest = output.shape
-    first_row = start // nz
-    last_row = (stop + nz - 1) // nz
-
-    for row in prange(first_row, last_row):
-        row_index = np.int64(row)
-        i = row_index // ny
-        j = row_index % ny
-        first_k = max(0, start - row_index * nz)
-        last_k = min(nz, stop - row_index * nz)
-        best_distances = np.empty(n_closest)
-        best_indices = np.empty(n_closest, dtype=np.int32)
-
-        for k in range(first_k, last_k):
-            _closest_centerlines(coefficients, i + origin_x, j + origin_y, k + origin_z, best_distances, best_indices)
-            for c in range(n_closest):
-                output[i, j, k, c] = best_indices[c]
-
-
-@njit(inline="always")
-def _bilinear_interpolate(distance_field: np.ndarray, u: float, v: float) -> float:
-    nx, ny = distance_field.shape
-
-    u += nx // 2
-    v += ny // 2
-
-    i = int(np.floor(u))
-    j = int(np.floor(v))
-
-    if i < 0 or i >= nx - 1 or j < 0 or j >= ny - 1:
-        return np.inf
-
-    du = u - i
-    dv = v - j
-
-    return (1 - du) * ((1 - dv) * distance_field[i, j] + dv * distance_field[i, j + 1]) + du * (
-        (1 - dv) * distance_field[i + 1, j] + dv * distance_field[i + 1, j + 1]
-    )
+    return nearest_index, minimum, second_minimum
 
 
 @njit(parallel=True, cache=True)
-def _compute_interface_fields_kernel(
-    start: int,
-    stop: int,
-    closest_lines: np.ndarray,
+def _compute_interface_indicator_kernel(
     coefficients: np.ndarray,
-    distance_field: np.ndarray,
-    indices_output: np.ndarray | None,
-    interface_distance_field_output: np.ndarray | None,
-    interface_indicator_output: np.ndarray | None,
+    half_length: float,
+    output: np.ndarray,
     sigma: float,
     origin_x: int,
     origin_y: int,
     origin_z: int,
-    cross_section_scale: int = 1,
 ) -> None:
-    _, ny, nz, n_closest = closest_lines.shape
+    nx, ny, nz = output.shape
 
-    for p in prange(start, stop):
-        index = np.int64(p)
+    for row in prange(nx * ny):
+        index = np.int64(row)
+        i = index // ny
+        j = index % ny
 
-        i = index // (ny * nz)
-        j = (index // nz) % ny
-        k = index % nz
-
-        x = i + origin_x
-        y = j + origin_y
-        z = k + origin_z
-
-        minimum = np.inf
-        second_minimum = np.inf
-        nearest_index = closest_lines[i, j, k, 0]
-
-        for c in range(n_closest):
-            line = closest_lines[i, j, k, c]
-
-            a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
-
-            u = a0 + ax * x + ay * y + az * z
-            v = b0 + bx * x + by * y + bz * z
-
-            distance = _bilinear_interpolate(distance_field, u * cross_section_scale, v * cross_section_scale)
-            distance /= cross_section_scale
-
-            if distance < minimum:
-                second_minimum = minimum
-                minimum = distance
-                nearest_index = line
-
-            elif distance < second_minimum:
-                second_minimum = distance
-
-        if indices_output is not None:
-            indices_output[i, j, k] = nearest_index
-
-        if interface_distance_field_output is not None or interface_indicator_output is not None:
-            interface_distance = 0.5 * (second_minimum - minimum) if np.isfinite(second_minimum) else np.inf
-
-            if interface_distance_field_output is not None:
-                interface_distance_field_output[i, j, k] = interface_distance
-
-            if interface_indicator_output is not None:
-                interface_indicator_output[i, j, k] = np.uint8(
-                    np.rint(255.0 * np.exp(-0.5 * (interface_distance / sigma) ** 2))
-                )
+        for k in range(nz):
+            _, minimum, second_minimum = _closest_segments(
+                coefficients, i + origin_x, j + origin_y, k + origin_z, half_length
+            )
+            interface_distance = 0.5 * (np.sqrt(second_minimum) - np.sqrt(minimum))
+            output[i, j, k] = np.uint8(np.rint(255.0 * np.exp(-0.5 * (interface_distance / sigma) ** 2)))
 
 
 @njit(parallel=True, cache=True)
@@ -1908,62 +1431,6 @@ def _cubic_bspline_basis(t: float) -> tuple[tuple[float, float, float, float], t
     )
     derivatives = (-0.5 * r * r, 1.5 * t2 - 2.0 * t, 0.5 + t - 1.5 * t2, 0.5 * t2)
     return weights, derivatives
-
-
-@njit(inline="always")
-def _control_cell_coordinate(x: float, spacing: float, n_cells: int) -> tuple[int, float]:
-    """Locate a coordinate in the physical control-cell domain."""
-    q = min(max(x / spacing, 0.0), float(n_cells))
-    i = min(int(np.floor(q)), n_cells - 1)
-    return i, q - i
-
-
-@njit(inline="never")
-def _evaluate_displacement_and_gradient(
-    displacements: np.ndarray,
-    control_spacing: np.ndarray,
-    x: float,
-    y: float,
-    z: float,
-    compute_displacement: bool = True,
-    compute_gradient: bool = True,
-) -> tuple[tuple[float, float, float], np.ndarray]:
-    """Direct pointwise spline evaluator retained as a numerical regression reference."""
-    hx, hy, hz = control_spacing
-    nx, ny, nz = displacements.shape[:3]
-    i, xi = _control_cell_coordinate(x, hx, nx - 3)
-    j, eta = _control_cell_coordinate(y, hy, ny - 3)
-    k, zeta = _control_cell_coordinate(z, hz, nz - 3)
-    wx, dx = _cubic_bspline_basis(xi)
-    wy, dy = _cubic_bspline_basis(eta)
-    wz, dz = _cubic_bspline_basis(zeta)
-
-    ux = displacements[i, j, k, 0]
-    uy = displacements[i, j, k, 1]
-    uz = displacements[i, j, k, 2]
-    F = np.eye(3, dtype=np.float64)
-
-    for a in range(4):
-        for b in range(4):
-            for c in range(4):
-                if compute_displacement:
-                    weight = wx[a] * wy[b] * wz[c]
-                    ux += weight * (displacements[i + a, j + b, k + c, 0] - displacements[i, j, k, 0])
-                    uy += weight * (displacements[i + a, j + b, k + c, 1] - displacements[i, j, k, 1])
-                    uz += weight * (displacements[i + a, j + b, k + c, 2] - displacements[i, j, k, 2])
-
-                if compute_gradient:
-                    dN_dx = dx[a] * wy[b] * wz[c] / hx
-                    dN_dy = wx[a] * dy[b] * wz[c] / hy
-                    dN_dz = wx[a] * wy[b] * dz[c] / hz
-
-                    for d in range(3):
-                        value = displacements[i + a, j + b, k + c, d] - displacements[i, j, k, d]
-                        F[d, 0] += value * dN_dx
-                        F[d, 1] += value * dN_dy
-                        F[d, 2] += value * dN_dz
-
-    return (ux, uy, uz), F
 
 
 @njit(inline="always")
@@ -2235,22 +1702,16 @@ def _compute_deformed_labeled_voxelisation_kernel(
     z_indices: np.ndarray,
     z_weights: np.ndarray,
     coefficients: np.ndarray,
-    cross_section_distance_field: np.ndarray,
+    half_length: float,
     void_distance_field: np.ndarray,
     labels: np.ndarray,
 ) -> None:
     nx, ny, nz = void_distance_field.shape
     cz = x_values.shape[2]
 
-    n_lines = coefficients.shape[0]
-    n_closest = min(4, n_lines)
-
     for i in prange(nx):
         values = np.empty((cz, 3))
         displacement = np.empty(3)
-
-        best_distances = np.empty(n_closest)
-        best_indices = np.empty(n_closest, dtype=np.int32)
 
         for j in range(ny):
             jy = y_indices[j]
@@ -2283,39 +1744,9 @@ def _compute_deformed_labeled_voxelisation_kernel(
                 y = j + displacement[1]
                 z = k + displacement[2]
 
-                _closest_centerlines(coefficients, x, y, z, best_distances, best_indices)
-
-                minimum = np.inf
-                nearest_index = best_indices[0]
-
-                for c in range(n_closest):
-                    line = best_indices[c]
-
-                    a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
-
-                    u = a0 + ax * x + ay * y + az * z
-                    v = b0 + bx * x + by * y + bz * z
-
-                    distance = _bilinear_interpolate(cross_section_distance_field, u, v)
-
-                    if distance < minimum:
-                        minimum = distance
-                        nearest_index = line
+                nearest_index, _, _ = _closest_segments(coefficients, x, y, z, half_length)
 
                 labels[i, j, k] = nearest_index + 1
-
-
-_CORNERS = np.array(
-    [
-        [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
-        [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]],
-        [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],
-        [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]],
-        [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]],
-        [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
-    ],
-    dtype=np.int8,
-)
 
 
 @njit(cache=True)
@@ -2379,77 +1810,3 @@ def _reclassify_labels(labels, remove, n_removed):
                 tail += 1
 
     return tail
-
-
-@njit(inline="always")
-def _exposed_faces(binary, i, j, k):
-    nx, ny, nz = binary.shape
-
-    return (
-        i == 0 or not binary[i - 1, j, k],
-        i == nx - 1 or not binary[i + 1, j, k],
-        j == 0 or not binary[i, j - 1, k],
-        j == ny - 1 or not binary[i, j + 1, k],
-        k == 0 or not binary[i, j, k - 1],
-        k == nz - 1 or not binary[i, j, k + 1],
-    )
-
-
-@njit(parallel=True, cache=True)
-def _count_candidate_faces_kernel(binary, indices):
-    _, ny, nz = binary.shape
-    counts = np.empty(len(indices), dtype=np.uint8)
-
-    for p in prange(len(indices)):
-        index = indices[p]
-
-        i = index // (ny * nz)
-        j = (index // nz) % ny
-        k = index % nz
-
-        if not binary[i, j, k]:
-            counts[p] = 0
-            continue
-
-        exposed = _exposed_faces(binary, i, j, k)
-
-        count = 0
-        for d in range(6):
-            count += exposed[d]
-
-        counts[p] = count
-
-    return counts
-
-
-@njit(parallel=True, cache=True)
-def _build_candidate_faces_kernel(binary, indices, offsets, voxel_size, corners, vertices, faces):
-    ny, nz = binary.shape[1:]
-
-    for p in prange(len(indices)):
-        index = indices[p]
-
-        i = index // (ny * nz)
-        j = (index // nz) % ny
-        k = index % nz
-
-        if not binary[i, j, k]:
-            continue
-
-        exposed = _exposed_faces(binary, i, j, k)
-        face_id = offsets[p]
-
-        for d in range(6):
-            if not exposed[d]:
-                continue
-
-            base = face_id * 4
-            faces[face_id, 0] = 4
-
-            for c in range(4):
-                vertices[base + c, 0] = (i + corners[d, c, 0]) * voxel_size
-                vertices[base + c, 1] = (j + corners[d, c, 1]) * voxel_size
-                vertices[base + c, 2] = (k + corners[d, c, 2]) * voxel_size
-                faces[face_id, c + 1] = base + c
-
-            face_id += 1
