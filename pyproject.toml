@@ -1,7 +1,7 @@
 [project]
 name = "flowtier"
-version = "2.2.0"
-description = "Filament segmentation through multilevel deformable registration of analytical reference geometry"
+version = "2.3.0"
+description = "Filament segmentation from interface geometry and filament centerlines using multilevel deformable registration"
 readme = "README.md"
 license = "GPL-3.0-or-later"
 authors = [

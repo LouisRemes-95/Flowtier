@@ -24,12 +24,14 @@ class AlgConfig:
     control_spacing: float
     cross_section_length: float
     mu: float = 0.1
+    void_reward: float = 1.0
     optimisation_relative_tolerance: float = 1e-4
     voxel_levels: int = 3
     control_levels: int = 3
     iterations_per_level: int = 100
     verbose: bool = False
     max_labels: int | None = None
+    cross_section_curvature: float = 0.0
 
 
 class _ObjectiveEvaluation(NamedTuple):
@@ -82,6 +84,10 @@ class DomainData:
             raise UserError("Mu must be finite and non-negative.")
         self._mu = alg_config.mu
 
+        if not np.isfinite(alg_config.void_reward) or alg_config.void_reward < 0:
+            raise UserError("Void reward must be finite and non-negative.")
+        self._void_reward = alg_config.void_reward
+
         if (
             not np.isfinite(alg_config.optimisation_relative_tolerance)
             or not 0 <= alg_config.optimisation_relative_tolerance < 1
@@ -108,6 +114,11 @@ class DomainData:
         if not np.isfinite(alg_config.cross_section_length) or alg_config.cross_section_length <= 0:
             raise UserError("Cross-section length must be finite and positive.")
         self._cross_section_length = alg_config.cross_section_length
+
+        curvature = alg_config.cross_section_curvature
+        if not np.isfinite(curvature) or abs(curvature) * (0.5 * self._cross_section_length) >= 1.0:
+            raise UserError("Cross-section curvature must be finite and satisfy abs(curvature) * length / 2 < 1.")
+        self._cross_section_curvature = curvature
 
         self._set_build_direction(alg_config.build_direction)
         self._set_and_adjust_boundaries(surface_path)
@@ -214,7 +225,7 @@ class DomainData:
                     atol=self._precision * 0.1,
                     rtol=0,
                 ),
-                axis=(1, 2),
+                axis=2,
             )
 
             smooth_vertices[boundary_mask] = fixed_vertices[boundary_mask]
@@ -445,6 +456,9 @@ class DomainData:
         x_values = np.einsum("xa,xajkd->xjkd", x_weights, coefficients)
 
         labels = np.empty(tuple(self._grid_shape), dtype=np.uint32)
+        arc = _arc_parameters(
+            self._cross_section_length / (2 * self._precision), self._cross_section_curvature * self._precision
+        )
 
         _compute_deformed_labeled_voxelisation_kernel(
             x_values,
@@ -453,7 +467,7 @@ class DomainData:
             z_indices,
             z_weights,
             self._affine_projection_coefficients,
-            self._cross_section_length / (2 * self._precision),
+            arc,
             self._void_distance_field,
             labels,
         )
@@ -498,7 +512,9 @@ class _RegistrationLevel:
         self._grid_shape = (domain._grid_shape - 1) // factor + 1
         self._relative_tolerance = domain._relative_tolerance
         self._verbose = domain._verbose
-        self._half_length = domain._cross_section_length / (2 * self._precision)
+        self._arc = _arc_parameters(
+            domain._cross_section_length / (2 * self._precision), domain._cross_section_curvature * self._precision
+        )
         self._sigma = max(1.0, 0.001 / self._precision)
 
         if factor == 1:
@@ -510,6 +526,12 @@ class _RegistrationLevel:
             )
             self._affine_projection_coefficients = domain._affine_projection_coefficients.copy()
             self._affine_projection_coefficients[:, (0, 4)] /= factor
+
+        if domain._void_reward > 0.0:
+            if factor == 1:
+                self._void_distance_field = self._void_distance_field.copy()
+
+            _apply_void_reward(self._void_distance_field, domain._void_reward / self._precision, 2.0 * self._sigma)
 
         self._interface_origin = np.full(3, -1, dtype=int)
         with _segmentation_status("Computing reference interface indicator", "Reference interface indicator computed"):
@@ -526,7 +548,7 @@ class _RegistrationLevel:
     ) -> np.ndarray:
         indicator = np.empty(shape, dtype=np.uint8) if output is None else output
         _compute_interface_indicator_kernel(
-            self._affine_projection_coefficients, self._half_length, indicator, self._sigma, *origin
+            self._affine_projection_coefficients, self._arc, indicator, self._sigma, *origin
         )
 
         return indicator
@@ -1269,15 +1291,38 @@ def _extend_voxel_region(
     return new_array, new_lower
 
 
+def _arc_parameters(half_length: float, curvature: float) -> tuple[float, float, float, float]:
+    """Precompute circular arc endpoint geometry in local voxel units."""
+    sine = curvature * half_length
+    cosine = np.sqrt(max(0.0, 1.0 - sine * sine))
+    endpoint_height = sine * half_length / (1.0 + cosine)
+    return half_length, curvature, float(endpoint_height), float(cosine)
+
+
 @njit(inline="always")
-def _segment_distance_squared(u: float, v: float, half_length: float) -> float:
-    du = max(0.0, abs(u) - half_length)
-    return du * du + v * v
+def _segment_distance_squared(u: float, v: float, arc: tuple[float, float, float, float]) -> float:
+    """Evaluate the exact squared distance to a straight segment or circular arc."""
+    half_length, curvature, endpoint_height, cosine = arc
+
+    if curvature == 0.0:
+        du = max(0.0, abs(u) - half_length)
+        return du * du + v * v
+
+    radial_v = 1.0 - curvature * v
+    if radial_v >= 0.0 and abs(u) * cosine <= half_length * radial_v:
+        radial_u = curvature * u
+        radial_norm = np.sqrt(radial_u * radial_u + radial_v * radial_v)
+        distance = (curvature * (u * u + v * v) - 2.0 * v) / (1.0 + radial_norm)
+        return distance * distance
+
+    du = abs(u) - half_length
+    dv = v - endpoint_height
+    return du * du + dv * dv
 
 
 @njit(inline="always")
 def _closest_segments(
-    coefficients: np.ndarray, x: float, y: float, z: float, half_length: float
+    coefficients: np.ndarray, x: float, y: float, z: float, arc: tuple[float, float, float, float]
 ) -> tuple[int, float, float]:
     nearest_index = 0
     minimum = np.inf
@@ -1287,7 +1332,7 @@ def _closest_segments(
         a0, ax, ay, az, b0, bx, by, bz = coefficients[line]
         u = a0 + ax * x + ay * y + az * z
         v = b0 + bx * x + by * y + bz * z
-        distance_squared = _segment_distance_squared(u, v, half_length)
+        distance_squared = _segment_distance_squared(u, v, arc)
 
         if distance_squared < minimum:
             second_minimum = minimum
@@ -1302,7 +1347,7 @@ def _closest_segments(
 @njit(parallel=True, cache=True)
 def _compute_interface_indicator_kernel(
     coefficients: np.ndarray,
-    half_length: float,
+    arc: tuple[float, float, float, float],
     output: np.ndarray,
     sigma: float,
     origin_x: int,
@@ -1317,9 +1362,7 @@ def _compute_interface_indicator_kernel(
         j = index % ny
 
         for k in range(nz):
-            _, minimum, second_minimum = _closest_segments(
-                coefficients, i + origin_x, j + origin_y, k + origin_z, half_length
-            )
+            _, minimum, second_minimum = _closest_segments(coefficients, i + origin_x, j + origin_y, k + origin_z, arc)
             interface_distance = 0.5 * (np.sqrt(second_minimum) - np.sqrt(minimum))
             output[i, j, k] = np.uint8(np.rint(255.0 * np.exp(-0.5 * (interface_distance / sigma) ** 2)))
 
@@ -1697,6 +1740,16 @@ def _compute_registration_cost_and_gradient_kernel(
 
 
 @njit(parallel=True, cache=True)
+def _apply_void_reward(cost_field: np.ndarray, reward: float, transition_length: float) -> None:
+    """Apply the smooth void reward in local voxel units."""
+    values = cost_field.ravel()
+
+    for index in prange(values.size):
+        distance = values[index]
+        values[index] = distance - 0.5 * reward * (1.0 - np.tanh(distance / transition_length))
+
+
+@njit(parallel=True, cache=True)
 def _compute_deformed_labeled_voxelisation_kernel(
     x_values: np.ndarray,
     y_indices: np.ndarray,
@@ -1704,7 +1757,7 @@ def _compute_deformed_labeled_voxelisation_kernel(
     z_indices: np.ndarray,
     z_weights: np.ndarray,
     coefficients: np.ndarray,
-    half_length: float,
+    arc: tuple[float, float, float, float],
     void_distance_field: np.ndarray,
     labels: np.ndarray,
 ) -> None:
@@ -1746,7 +1799,7 @@ def _compute_deformed_labeled_voxelisation_kernel(
                 y = j + displacement[1]
                 z = k + displacement[2]
 
-                nearest_index, _, _ = _closest_segments(coefficients, x, y, z, half_length)
+                nearest_index, _, _ = _closest_segments(coefficients, x, y, z, arc)
 
                 labels[i, j, k] = nearest_index + 1
 

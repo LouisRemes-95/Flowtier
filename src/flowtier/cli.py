@@ -26,8 +26,8 @@ class RichArgumentParser(argparse.ArgumentParser):
 def build_parser() -> RichArgumentParser:
     parser = RichArgumentParser(
         prog="Flowtier",
-        description="Filament segmentation from a solid-void interface, filament centerlines "
-        "and an analytical reference segment.",
+        description="Filament segmentation from interface geometry"
+        " and filament centerlines using multilevel deformable registration",
         formatter_class=RichHelpFormatter,
         allow_abbrev=False,
     )
@@ -83,7 +83,14 @@ def build_parser() -> RichArgumentParser:
         "--cross-section-length",
         type=float,
         required=True,
-        help=r"Length of the reference cross-section segment in \[mm]",
+        help=r"Horizontal width of the reference cross-section in \[mm]",
+    )
+    algorithm_group.add_argument(
+        "-csc",
+        "--cross-section-curvature",
+        type=float,
+        default=0.0,
+        help=r"Signed reference curvature in \[mm⁻¹] (negative: arch; positive: smile; default: %(default)s)",
     )
     algorithm_group.add_argument(
         "-cs",
@@ -98,6 +105,13 @@ def build_parser() -> RichArgumentParser:
         type=float,
         default=0.1,
         help="Elastic regularisation coefficient (default: %(default)s)",
+    )
+    algorithm_group.add_argument(
+        "-vr",
+        "--void-reward",
+        type=float,
+        default=1.0,
+        help=r"Additional registration reward inside voids in \[mm] (default: %(default)s; 0 disables)",
     )
     algorithm_group.add_argument(
         "-vl",
@@ -189,7 +203,9 @@ def main() -> int:
             build_direction=np.array(args.build_direction),
             control_spacing=args.control_spacing,
             cross_section_length=args.cross_section_length,
+            cross_section_curvature=args.cross_section_curvature,
             mu=args.mu,
+            void_reward=args.void_reward,
             optimisation_relative_tolerance=args.optimisation_relative_tolerance,
             voxel_levels=args.voxel_levels,
             control_levels=args.control_levels,
